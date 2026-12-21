@@ -3,7 +3,9 @@
 #include "core/capacity_host.h"
 #include "core/scope_guard.h"
 
+#ifndef TELA_BACKEND_VULKAN
 #include <cuda_runtime.h>
+#endif
 
 #include <cstdint>
 #include <string>
@@ -32,6 +34,7 @@ std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail = {}
 std::string oom_message(int device, std::string_view detail = {});
 bool is_preflight_oom(const GpuVramSnapshot& snap, std::uint64_t min_free_mib, std::uint64_t self_pid = 0) noexcept;
 void require_free_vram(int device, std::uint64_t min_free_mib = 4096);
+#ifndef TELA_BACKEND_VULKAN
 static_assert(static_cast<int>(cudaSuccess) == 0);
 static_assert(static_cast<int>(cudaErrorMemoryAllocation) == 2);
 static_assert(static_cast<int>(cudaErrorDevicesUnavailable) == 46);
@@ -56,13 +59,15 @@ static_assert(static_cast<int>(cudaErrorUnknown) == 999);
 constexpr bool is_fatal_error(cudaError_t error) noexcept {
   return cuda::is_fatal_cuda_error_code(static_cast<int>(error));
 }
-
 void check(cudaError_t error, const char* expr, const char* file, int line);
 void verify_device_select(cudaError_t error, int device, const char* expr, const char* file, int line);
+#endif
 
 }
 
+#ifndef TELA_BACKEND_VULKAN
 #define CUDA_CHECK(expr) ::tela::check((expr), #expr, __FILE__, __LINE__)
+#endif
 
 namespace tela::gpu {
 
@@ -71,6 +76,7 @@ GpuVramSnapshot query_vram(int device, std::string_view cuda_bus, std::string_vi
                            bool include_processes = true) noexcept;
 }
 
+#ifndef TELA_BACKEND_VULKAN
 inline void sync_download(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 inline void sync_setup(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 inline void sync_diagnostic(cudaStream_t stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
@@ -78,5 +84,6 @@ inline void drain_stream(cudaStream_t stream) noexcept { (void)cudaStreamSynchro
 inline void drain_teardown(cudaStream_t stream) noexcept {
   if (stream) cudaStreamSynchronize(stream);
 }
+#endif
 
 }

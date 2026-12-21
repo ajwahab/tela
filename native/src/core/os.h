@@ -539,6 +539,8 @@ void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::pat
 const char* cuda_driver_library_name() noexcept;
 std::span<const char* const> nvenc_library_names() noexcept;
 bool has_cuda_driver() noexcept;
+const char* vulkan_loader_library_name() noexcept;
+bool has_vulkan_driver() noexcept;
 void* load_nvml_library() noexcept;
 void* load_library(const char* name) noexcept;
 void* load_symbol(void* lib, const char* name) noexcept;
