@@ -1,6 +1,9 @@
 #pragma once
 
 #include "core/os.h"
+#ifdef TELA_BACKEND_VULKAN
+#include "core/dtype.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -91,6 +94,14 @@ inline const TensorView& expect_float(const Safetensors& file, std::string_view 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count);
 void read_bf16_bits_into(const Safetensors& file, std::string_view name, std::uint16_t* dst, std::size_t count);
 void read_f16_bits_into(const Safetensors& file, std::string_view name, std::uint16_t* dst, std::size_t count);
+#ifdef TELA_BACKEND_VULKAN
+inline void read_into(const Safetensors& file, std::string_view name, BF16* dst, std::size_t count) {
+  read_bf16_bits_into(file, name, reinterpret_cast<std::uint16_t*>(dst), count);
+}
+inline void read_into(const Safetensors& file, std::string_view name, FP16* dst, std::size_t count) {
+  read_f16_bits_into(file, name, reinterpret_cast<std::uint16_t*>(dst), count);
+}
+#endif
 double read_scalar_f64(const Safetensors& file, std::string_view name);
 
 template <class T>
@@ -113,6 +124,18 @@ struct DtypeOf<float> {
   static constexpr bool k_supported = true;
   static constexpr Dtype k_dtype = Dtype::f32;
 };
+#ifdef TELA_BACKEND_VULKAN
+template <>
+struct DtypeOf<BF16> {
+  static constexpr bool k_supported = true;
+  static constexpr Dtype k_dtype = Dtype::bf16;
+};
+template <>
+struct DtypeOf<FP16> {
+  static constexpr bool k_supported = true;
+  static constexpr Dtype k_dtype = Dtype::f16;
+};
+#endif
 
 template <class T>
 void queue_or_convert(const Safetensors& file, std::string_view name, std::span<const std::int64_t> shape, T* dst,
