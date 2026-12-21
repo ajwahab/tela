@@ -56,6 +56,7 @@ class DutyPacer {
     });
   }
 
+#ifndef TELA_BACKEND_VULKAN
   void pace(cudaStream_t stream) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto now = Clock::now();
@@ -63,6 +64,7 @@ class DutyPacer {
     work_start_ = Clock::now();
     armed_ = true;
   }
+#endif
 
  private:
   bool stopped() const noexcept { return stop_ && stop_->load(std::memory_order_acquire); }
@@ -83,9 +85,11 @@ inline DutyPacer* active_pacer() noexcept { return active_pacer_slot(); }
 
 inline bool is_paced() noexcept { return active_pacer_slot() != nullptr; }
 
+#ifndef TELA_BACKEND_VULKAN
 inline void pace(cudaStream_t stream) {
   if (DutyPacer* p = active_pacer_slot()) p->pace(stream);
 }
+#endif
 
 struct DutyScope {
   std::optional<DutyPacer> pacer;
