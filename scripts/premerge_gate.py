@@ -228,6 +228,7 @@ def step_lint(base: str | None = None) -> None:
         [py, "scripts/test_gate_contract.py"],
         [py, "scripts/test_check_sdk_install.py"],
         [py, "scripts/test_verify_seppia_sync.py"],
+        [py, "scripts/test_cli_flag_parity.py"],
         [py, "scripts/test_perf_lint.py"],
         [py, "scripts/test_check_nsys_budget.py"],
         [py, "scripts/test_style_scan.py"],
