@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,5 +26,7 @@ std::vector<int> pick_clip_frames(int source_frames, double src_fps, double targ
 bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames, std::size_t frame_bytes,
                           std::span<const int> picked, std::vector<std::uint8_t>& out,
                           gpu::HostFitCredit credit = {});
+void embed_webp_metadata(const std::filesystem::path& file, int width, int height, std::string_view metadata_json);
+std::optional<std::string> read_webp_metadata(const std::filesystem::path& file);
 
 }
