@@ -212,6 +212,18 @@ int main() {
 
   const tela::vk::MemoryInfo mem_before = ctx.memory_info();
   check_cond(mem_before.total_bytes > 0, "Device memory total must be positive");
+  check_cond(mem_before.free_bytes <= mem_before.total_bytes, "Device memory free must not exceed total");
+  // total_bytes is heap capacity, not heapBudget: allocating must not change
+  // it (the old heapBudget-as-total reporting moved with global usage).
+  {
+    tela::vk::Buffer big(ctx, std::size_t(64) << 20, tela::vk::MemoryUsage::device_local);
+    check_cond(big.valid(), "64 MiB device_local allocation for memory_info stability");
+    const tela::vk::MemoryInfo mem_after = ctx.memory_info();
+    check_cond(mem_after.total_bytes == mem_before.total_bytes,
+               "Device memory total must be stable across allocations (capacity, not budget)");
+    check_cond(mem_after.free_bytes <= mem_before.free_bytes,
+               "Device memory free must not grow after an allocation");
+  }
 
   test_buffer_roundtrip(ctx, tela::vk::MemoryUsage::device_local, "device_local roundtrip");
   test_buffer_roundtrip(ctx, tela::vk::MemoryUsage::host_upload, "host_upload roundtrip");
