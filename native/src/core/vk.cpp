@@ -144,6 +144,10 @@ std::vector<VkExtensionProperties> device_extensions(VkPhysicalDevice phys) {
   return exts;
 }
 
+bool counts_toward_vram(const VkMemoryHeap& heap, bool is_integrated) noexcept {
+  return is_integrated || (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+}
+
 DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t compute_family) {
   DeviceInfo info;
   info.index = index;
@@ -232,17 +236,17 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
     const std::size_t size = static_cast<std::size_t>(mp.memoryHeaps[i].size);
     if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
       info.device_local_bytes += size;
-      if (info.has_memory_budget) {
-        const std::size_t b = static_cast<std::size_t>(budget.heapBudget[i]);
-        const std::size_t u = static_cast<std::size_t>(budget.heapUsage[i]);
-        info.vram_total_bytes += b > 0 ? b : size;
-        info.vram_free_bytes += b > u ? (b - u) : 0;
-      } else {
-        info.vram_total_bytes += size;
-        info.vram_free_bytes += size;
-      }
     } else {
       info.host_visible_bytes += size;
+    }
+    if (!counts_toward_vram(mp.memoryHeaps[i], info.is_integrated)) continue;
+    info.vram_total_bytes += size;
+    if (info.has_memory_budget) {
+      const std::size_t b = static_cast<std::size_t>(budget.heapBudget[i]);
+      const std::size_t u = static_cast<std::size_t>(budget.heapUsage[i]);
+      info.vram_free_bytes += b > 0 ? (b > u ? (b - u) : 0) : (size > u ? (size - u) : 0);
+    } else {
+      info.vram_free_bytes += size;
     }
   }
   return info;
@@ -765,16 +769,15 @@ MemoryInfo Context::memory_info() const noexcept {
   vkGetPhysicalDeviceMemoryProperties2(physical_, &mem2);
   const VkPhysicalDeviceMemoryProperties& mp = mem2.memoryProperties;
   for (std::uint32_t i = 0; i < mp.memoryHeapCount; ++i) {
-    if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
+    if (!counts_toward_vram(mp.memoryHeaps[i], info_.is_integrated)) continue;
     const std::size_t size = static_cast<std::size_t>(mp.memoryHeaps[i].size);
+    out.total_bytes += size;
     if (info_.has_memory_budget) {
       const std::size_t b = static_cast<std::size_t>(budget.heapBudget[i]);
       const std::size_t u = static_cast<std::size_t>(budget.heapUsage[i]);
-      out.total_bytes += b > 0 ? b : size;
       out.used_bytes += u;
-      out.free_bytes += b > u ? (b - u) : 0;
+      out.free_bytes += b > 0 ? (b > u ? (b - u) : 0) : (size > u ? (size - u) : 0);
     } else {
-      out.total_bytes += size;
       out.free_bytes += size;
     }
   }
