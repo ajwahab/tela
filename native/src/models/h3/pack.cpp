@@ -1,6 +1,7 @@
 #include "models/h3/pack.h"
 
 #include "engine/inpaint.h"
+#include "models/common/window_prompt.h"
 #include "models/h3/layout.h"
 
 #include <algorithm>
@@ -1157,7 +1158,16 @@ std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSch
 }
 
 PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan, bool allow_single_pipe) {
-  return window::split_prompt(prompt, plan, allow_single_pipe);
+  const std::size_t n_win = plan.windows.size();
+  if (n_win <= 1 || prompt.empty()) return {};
+  std::vector<window_prompt::TimeSpan> spans;
+  spans.reserve(n_win);
+  for (const Window& w : plan.windows) {
+    spans.push_back({double(pixel_frame_start(w.video_begin)) / 24.0,
+                     double(pixel_frame_start(w.video_begin + w.video_len)) / 24.0});
+  }
+  window_prompt::SplitResult res = window_prompt::split(prompt, spans, allow_single_pipe);
+  return {std::move(res.texts), res.beat_count, res.had_separator, res.sliced_by_time};
 }
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c) {

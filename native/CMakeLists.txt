@@ -393,6 +393,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/models/common/sampler_vk.cpp
     src/models/common/tokenizer.cpp
     src/models/common/tokenizer_load.cpp
+    src/models/common/window_prompt.cpp
     src/models/qwen3vl/vk.cpp
     src/models/diffusion_vk.cpp
     src/models/relayvsr/vk.cpp
@@ -959,6 +960,7 @@ tela_apply_warnings(tela_nn)
 
 add_library(tela_common STATIC
   src/models/common/graph.cpp
+  src/models/common/window_prompt.cpp
   src/models/common/horizon_basis.cu
   src/models/common/liteca.cpp
   src/models/common/liteca.cu

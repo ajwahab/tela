@@ -10,6 +10,7 @@
 #include "models/common/dial.h"
 #include "models/common/guidance_vk.h"
 #include "models/common/sampler_vk.h"
+#include "models/common/window_prompt.h"
 #include "models/h3/audio_vae_vk.h"
 #include "models/h3/refmod_vk.h"
 #include "models/h3/vae_vk.h"
@@ -314,6 +315,12 @@ inline int choose_h3_window_stride(int win_t, int window_overlap) noexcept {
   return std::max(1, win_t - ov);
 }
 
+inline int h3_pixel_frame_start(int latent_t) noexcept {
+  int sum = 0;
+  for (int k = 0; k < latent_t; ++k) sum += (k % 5 == 0) ? 1 : 4;
+  return sum;
+}
+
 inline int h3_window_pixel_frames(int latent_t) noexcept {
   if (latent_t <= 0) return 0;
   if (latent_t <= 2) return 5;
@@ -566,42 +573,28 @@ inline std::vector<std::uint8_t> resize_rgb(const std::uint8_t* src, int frames,
   return dst;
 }
 
+inline std::vector<window_prompt::TimeSpan> h3_window_time_spans(std::span<const WindowSpan> windows,
+                                                               double fps = 24.0) {
+  const double rate = fps > 0.0 ? fps : 24.0;
+  std::vector<window_prompt::TimeSpan> spans;
+  spans.reserve(windows.size());
+  for (const WindowSpan& w : windows) {
+    spans.push_back({double(h3_pixel_frame_start(w.video_begin)) / rate,
+                     double(h3_pixel_frame_start(w.video_begin + w.video_len)) / rate});
+  }
+  return spans;
+}
+
+inline window_prompt::SplitResult split_window_prompts_for_spans(std::string_view prompt,
+                                                                 std::span<const WindowSpan> windows,
+                                                                 double fps = 24.0,
+                                                                 bool allow_single_pipe = true) {
+  const auto spans = h3_window_time_spans(windows, fps);
+  return window_prompt::split(prompt, spans, allow_single_pipe);
+}
+
 inline std::vector<std::string> split_window_prompts(std::string_view prompt, bool allow_single_pipe = true) {
-  if (prompt.empty()) return {std::string(prompt)};
-  auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
-  auto next_sep = [&](std::size_t from, bool single_pipe) -> std::pair<std::size_t, std::size_t> {
-    if (single_pipe) {
-      const std::size_t p = prompt.find(" | ", from);
-      return p == std::string_view::npos ? std::pair{p, std::size_t(0)} : std::pair{p, std::size_t(3)};
-    }
-    for (std::size_t i = std::max(from, std::size_t(1)); i + 2 < prompt.size(); ++i) {
-      if (prompt[i] == '|' && prompt[i + 1] == '|' && is_ws(prompt[i - 1]) && is_ws(prompt[i + 2])) {
-        return {i, std::size_t(2)};
-      }
-    }
-    return {std::string_view::npos, std::size_t(0)};
-  };
-
-  bool single_pipe = false;
-  if (next_sep(0, false).first == std::string_view::npos) {
-    if (!allow_single_pipe || prompt.find('\n') != std::string_view::npos ||
-        prompt.find('\r') != std::string_view::npos || next_sep(0, true).first == std::string_view::npos) {
-      return {std::string(prompt)};
-    }
-    single_pipe = true;
-  }
-
-  std::vector<std::string> parts;
-  for (std::size_t pos = 0; pos <= prompt.size();) {
-    const auto [at, len] = next_sep(pos, single_pipe);
-    const std::string_view seg =
-        parse::trim(at == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, at - pos));
-    if (!seg.empty()) parts.emplace_back(seg);
-    if (at == std::string_view::npos) break;
-    pos = at + len;
-  }
-  if (parts.size() < 2) return {std::string(prompt)};
-  return parts;
+  return window_prompt::split_beats(prompt, allow_single_pipe);
 }
 
 inline std::vector<std::uint8_t> run_pixel_upscaler(vk::Context&, vk_ops::Kernels&, const UpscalerSpec&,

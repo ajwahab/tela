@@ -110,6 +110,7 @@ struct PromptBeats {
   std::vector<std::string> texts;
   int beat_count = 0;
   bool split_active = false;
+  bool sliced_by_time = false;
 };
 
 enum class LatentLayout : std::uint8_t { c_t_hw, t_c };

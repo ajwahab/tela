@@ -272,32 +272,49 @@ std::vector<std::uint8_t> Decoder::decode_rgb24(vk::Context& ctx, vk_ops::Kernel
       rec_conv(b, ops, vk_ops::whole(d_in), post_quant_conv_, tmp0, h, w);
       b.barrier();
       rec_conv(b, ops, tmp0, conv_in_, cur, h, w);
-      b.barrier();
     } else {
       rec_conv(b, ops, vk_ops::whole(d_in), conv_in_, cur, h, w);
-      b.barrier();
     }
+    b.submit();
+  }
+  {
+    vk::Batch b(ctx);
     rec_res(b, ops, cur, tmp0, tmp1, mid1_, h, w, cfg_.eps);
-    if (mid_attn_.valid()) rec_mid_attn(b, ops, cur, tmp0, tmp1, mid_q, mid_v, mid_attn_, h, w, cfg_.eps);
+    b.submit();
+  }
+  if (mid_attn_.valid()) {
+    vk::Batch b(ctx);
+    rec_mid_attn(b, ops, cur, tmp0, tmp1, mid_q, mid_v, mid_attn_, h, w, cfg_.eps);
+    b.submit();
+  }
+  {
+    vk::Batch b(ctx);
     rec_res(b, ops, cur, tmp0, tmp1, mid2_, h, w, cfg_.eps);
-    for (int lvl = 3; lvl >= 0; --lvl) {
-      const auto& stg = up_[static_cast<std::size_t>(lvl)];
-      for (int bi = 0; bi < 3; ++bi) {
-        rec_res(b, ops, cur, tmp0, tmp1, stg.blocks[static_cast<std::size_t>(bi)], h, w, cfg_.eps);
-      }
-      if (stg.has_upsample) {
-        const std::size_t in_bytes = std::size_t(stg.upsample.in_c) * h * w * sizeof(float);
-        const std::size_t up_bytes = in_bytes * 4u;
-        ops.record_upsample2x(b, vk_ops::slice(cur, 0u, in_bytes), vk_ops::slice(tmp0, 0u, up_bytes), 1,
-                              stg.upsample.in_c, h, w);
-        b.barrier();
-        h *= 2;
-        w *= 2;
-        rec_conv(b, ops, tmp0, stg.upsample, tmp1, h, w);
-        b.barrier();
-        std::swap(cur, tmp1);
-      }
+    b.submit();
+  }
+  for (int lvl = 3; lvl >= 0; --lvl) {
+    const auto& stg = up_[static_cast<std::size_t>(lvl)];
+    for (int bi = 0; bi < 3; ++bi) {
+      vk::Batch b(ctx);
+      rec_res(b, ops, cur, tmp0, tmp1, stg.blocks[static_cast<std::size_t>(bi)], h, w, cfg_.eps);
+      b.submit();
     }
+    if (stg.has_upsample) {
+      vk::Batch b(ctx);
+      const std::size_t in_bytes = std::size_t(stg.upsample.in_c) * h * w * sizeof(float);
+      const std::size_t up_bytes = in_bytes * 4u;
+      ops.record_upsample2x(b, vk_ops::slice(cur, 0u, in_bytes), vk_ops::slice(tmp0, 0u, up_bytes), 1,
+                            stg.upsample.in_c, h, w);
+      b.barrier();
+      h *= 2;
+      w *= 2;
+      rec_conv(b, ops, tmp0, stg.upsample, tmp1, h, w);
+      b.submit();
+      std::swap(cur, tmp1);
+    }
+  }
+  {
+    vk::Batch b(ctx);
     rec_norm(b, ops, cur, norm_out_, tmp0, h, w, cfg_.eps, true);
     b.barrier();
     rec_conv(b, ops, tmp0, conv_out_, tmp1, h, w);
