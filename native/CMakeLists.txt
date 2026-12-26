@@ -182,7 +182,46 @@ function(tela_apply_warnings target)
   endif()
 endfunction()
 
+add_library(tela_utf8proc STATIC third_party/utf8proc/utf8proc.c)
+target_include_directories(tela_utf8proc SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
+target_compile_definitions(tela_utf8proc PUBLIC UTF8PROC_STATIC)
+if(MSVC)
+  target_compile_options(tela_utf8proc PRIVATE /w)
+else()
+  target_compile_options(tela_utf8proc PRIVATE -w)
+endif()
+set_target_properties(tela_utf8proc PROPERTIES C_VISIBILITY_PRESET hidden)
+
+add_library(tela_os_host STATIC
+  src/core/os/cpu.cpp
+  src/core/os/proc.cpp
+  src/core/os/term.cpp
+  src/core/parse.cpp
+)
+tela_apply_warnings(tela_os_host)
+target_include_directories(tela_os_host PUBLIC src include)
+target_link_libraries(tela_os_host PUBLIC Threads::Threads)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(tela_os_host PRIVATE ${CMAKE_DL_LIBS})
+elseif(WIN32)
+  target_link_libraries(tela_os_host PRIVATE shell32 ws2_32)
+endif()
+
 if(_tela_backend_resolved STREQUAL "vulkan")
+  add_library(tela_admission_host STATIC
+    src/core/admission.cpp
+    src/core/capacity_host.cpp
+  )
+  tela_apply_warnings(tela_admission_host)
+  target_include_directories(tela_admission_host PUBLIC src include)
+
+  add_library(tela_memory_plan_host STATIC
+    src/gpu/memory_plan.cpp
+  )
+  tela_apply_warnings(tela_memory_plan_host)
+  target_include_directories(tela_memory_plan_host PUBLIC src include)
+  target_compile_definitions(tela_memory_plan_host PRIVATE TELA_BACKEND_VULKAN=1)
+  target_link_libraries(tela_memory_plan_host PUBLIC tela_admission_host)
   find_package(Vulkan REQUIRED)
   find_program(TELA_GLSLC NAMES glslc)
   find_program(TELA_GLSLANG NAMES glslangValidator)
@@ -364,23 +403,22 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/core/fetch.cpp
     src/core/log.cpp
     src/core/os/fs.cpp
+    src/core/os/iommu.cpp
     src/core/os/mem.cpp
-    src/core/os/proc.cpp
-    src/core/os/term.cpp
-    src/core/parse.cpp
     src/core/safetensors.cpp
     src/core/vk.cpp
     src/engine/banner.cpp
   )
   target_include_directories(tela_vk_core PUBLIC src include)
   target_include_directories(tela_vk_core SYSTEM PRIVATE third_party)
-  target_link_libraries(tela_vk_core PUBLIC Vulkan::Vulkan Threads::Threads)
+  target_link_libraries(tela_vk_core PUBLIC tela_os_host tela_admission_host Vulkan::Vulkan Threads::Threads)
   if(UNIX AND NOT APPLE)
     target_link_libraries(tela_vk_core PRIVATE ${CMAKE_DL_LIBS})
   elseif(WIN32)
     target_link_libraries(tela_vk_core PRIVATE shell32)
   endif()
   target_compile_definitions(tela_vk_core PUBLIC TELA_BACKEND_VULKAN=1)
+  target_compile_definitions(tela_memory_plan_host PRIVATE TELA_BACKEND_VULKAN=1)
   tela_apply_warnings(tela_vk_core)
 
   add_library(tela_vk_kernels STATIC
@@ -391,8 +429,6 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/models/common/guidance_vk.cpp
     src/models/common/resample.cpp
     src/models/common/sampler_vk.cpp
-    src/models/common/tokenizer.cpp
-    src/models/common/tokenizer_load.cpp
     src/models/common/window_prompt.cpp
     src/models/qwen3vl/vk.cpp
     src/models/diffusion_vk.cpp
@@ -413,7 +449,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   )
   target_include_directories(tela_vk_kernels PRIVATE "${_vk_gen_dir}")
   target_include_directories(tela_vk_kernels SYSTEM PRIVATE third_party)
-  target_link_libraries(tela_vk_kernels PUBLIC tela_vk_core)
+  target_link_libraries(tela_vk_kernels PUBLIC tela_vk_core tela_text)
   if(_vk_coop_enabled)
     target_compile_definitions(tela_vk_kernels PRIVATE TELA_VK_HAVE_COOP_MAT=1)
   endif()
@@ -442,7 +478,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   target_include_directories(tela-cli PRIVATE "${PROJECT_SOURCE_DIR}/apps/tela")
   target_include_directories(tela-cli SYSTEM PRIVATE third_party "${PROJECT_SOURCE_DIR}/third_party/cpp-httplib")
   target_compile_definitions(tela-cli PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
-  target_link_libraries(tela-cli PRIVATE tela_vk_kernels tela_vk_core Threads::Threads)
+  target_link_libraries(tela-cli PRIVATE tela_vk_kernels tela_vk_core tela_memory_plan_host Threads::Threads)
   if(WIN32)
     target_link_libraries(tela-cli PRIVATE ws2_32 crypt32)
   endif()
@@ -563,31 +599,6 @@ if(TELA_ENABLE_CUDA)
   file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/tela_cuda_archs.h"
        CONTENT "#pragma once\n#define TELA_CUDA_ARCHITECTURES_STR \"@_tela_cuda_archs_str@\"\n"
        @ONLY)
-endif()
-
-add_library(tela_utf8proc STATIC third_party/utf8proc/utf8proc.c)
-target_include_directories(tela_utf8proc SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
-target_compile_definitions(tela_utf8proc PUBLIC UTF8PROC_STATIC)
-if(MSVC)
-  target_compile_options(tela_utf8proc PRIVATE /w)
-else()
-  target_compile_options(tela_utf8proc PRIVATE -w)
-endif()
-set_target_properties(tela_utf8proc PROPERTIES C_VISIBILITY_PRESET hidden)
-
-add_library(tela_os_host STATIC
-  src/core/os/cpu.cpp
-  src/core/os/proc.cpp
-  src/core/os/term.cpp
-  src/core/parse.cpp
-)
-tela_apply_warnings(tela_os_host)
-target_include_directories(tela_os_host PUBLIC src include)
-target_link_libraries(tela_os_host PUBLIC Threads::Threads)
-if(UNIX AND NOT APPLE)
-  target_link_libraries(tela_os_host PRIVATE ${CMAKE_DL_LIBS})
-elseif(WIN32)
-  target_link_libraries(tela_os_host PRIVATE shell32 ws2_32)
 endif()
 
 add_library(tela_seppia_serve STATIC

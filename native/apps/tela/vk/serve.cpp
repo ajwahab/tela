@@ -13,7 +13,7 @@
 #include "kernels/vk/ops.h"
 #include "models/common/guidance_vk.h"
 #include "models/common/sampler_vk.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "models/diffusion_vk.h"
 #include "models/h3/audio_vae_vk.h"
 #include "models/h3/av_latent.h"
@@ -437,7 +437,7 @@ struct ServerState {
         if (tok_dir.empty()) {
           throw std::runtime_error("serve: H3 prompt encoding requires --tokenizer <qwen2-tokenizer>");
         }
-        const text_encoder::Tokenizer tok(tok_dir, vk_render_helpers::h3_added_tokens());
+        const text::Tokenizer tok(tok_dir, vk_render_helpers::h3_added_tokens());
         const std::vector<std::int32_t> ids = tok.encode(prompt);
         const auto enc = qwen3vl_vk::Encoder::load(*ctx, te, parse_weight_format(quant), group_size);
         const std::vector<BF16> hid = enc.encode(*ctx, *ops, ids);

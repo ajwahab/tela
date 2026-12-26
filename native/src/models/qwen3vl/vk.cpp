@@ -986,7 +986,7 @@ std::vector<BF16> Encoder::encode(vk::Context& ctx, vk_ops::Kernels& ops, std::s
 }
 
 MultimodalOutput Encoder::encode_multimodal(vk::Context& ctx, vk_ops::Kernels& ops,
-                                            const text_encoder::Tokenizer& tokenizer, std::span<const Picture> sheets,
+                                            const text::Tokenizer& tokenizer, std::span<const Picture> sheets,
                                             std::string_view prompt, std::string_view picture_label) const {
   if (sheets.empty() || !cfg_.has_vision() || !file_) {
     const std::vector<std::int32_t> ids = tokenizer.encode(prompt);

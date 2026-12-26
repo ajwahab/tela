@@ -20,7 +20,7 @@
 #include "models/common/fit.h"
 #include "models/common/guidance_vk.h"
 #include "models/common/sampler_vk.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "models/diffusion_vk.h"
 #include "models/h3/audio_vae_vk.h"
 #include "models/h3/av_latent.h"
@@ -1538,7 +1538,7 @@ int run(const std::vector<std::string>& args) {
       if (rc != 0) return rc;
       shot_files.push_back(shot_out);
     }
-    engine::concat_clips(shot_files, output, video_encode, meta_str);
+    engine::concat_clips(shot_files, output, meta_str);
     write_sidecar_if_requested(metadata_mode, output, render_meta);
     std::error_code ec;
     fs::remove_all(work_dir, ec);
@@ -1654,7 +1654,7 @@ int run(const std::vector<std::string>& args) {
     if (te_path.empty() || prompts.empty()) return out;
 
     const bool explicit_toks = use_explicit_tokens && !tokens_spec.empty() && prompts.size() == 1;
-    std::optional<text_encoder::Tokenizer> tok;
+    std::optional<text::Tokenizer> tok;
     if (!explicit_toks) {
       const fs::path tok_dir = find_tokenizer_dir(tokenizer_path, roots);
       tok.emplace(tok_dir, rh::h3_added_tokens());
@@ -2823,7 +2823,7 @@ int run(const std::vector<std::string>& args) {
   if (output.empty()) output = "hidden_states.safetensors";
   const auto ids = !tokens_spec.empty()
                        ? parse_tokens(tokens_spec)
-                       : text_encoder::Tokenizer(find_tokenizer_dir(tokenizer_path, roots), rh::h3_added_tokens())
+                       : text::Tokenizer(find_tokenizer_dir(tokenizer_path, roots), rh::h3_added_tokens())
                              .encode(strip_escaped_parens(prompt_text));
   if (ids.empty()) throw std::runtime_error("render: prompt/tokens produced 0 token IDs");
   const auto t_load0 = std::chrono::steady_clock::now();
