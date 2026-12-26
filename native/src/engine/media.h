@@ -1,7 +1,9 @@
 #pragma once
 
 #include "core/os.h"
+#ifndef TELA_BACKEND_VULKAN
 #include "core/spill_file.h"
+#endif
 #include "tela/engine.h"
 
 #include <algorithm>
@@ -141,6 +143,7 @@ class MemoryFrameSink final : public FrameSink {
   bool open_ = false, finished_ = false;
 };
 
+#ifndef TELA_BACKEND_VULKAN
 class SpillFrameSource final : public FrameSource {
  public:
   SpillFrameSource(std::span<const SpillRange> ranges, int frames, int width, int height, double fps = 24.0);
@@ -187,6 +190,7 @@ class SpillFrameSink final : public FrameSink {
   std::size_t frame_bytes_ = 0;
   bool open_ = false, finished_ = false;
 };
+#endif
 
 class AudioAttachSink final : public FrameSink {
  public:

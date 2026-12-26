@@ -2,7 +2,7 @@
 #include "core/safetensors.h"
 #include "engine/banner.h"
 #include "engine/preview_options.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "vk/flags.h"
 #include "vk/render_exec.h"
 
@@ -972,7 +972,7 @@ void test_cli_binary(const fs::path& bin) {
     {
       const fs::path tok_dir = fs::path(TELA_ASSETS_DIR) / "qwen2-tokenizer";
       if (fs::is_directory(tok_dir)) {
-        const tela::text_encoder::Tokenizer tok(tok_dir);
+        const tela::text::Tokenizer tok(tok_dir);
         const auto ids = tok.encode("a beaver laying on its back flapping its right flipper");
         require(ids.size() >= 8, "qwen2-tokenizer should produce prompt token IDs");
       }

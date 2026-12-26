@@ -1,6 +1,10 @@
 #include "engine/media.h"
 #include "engine/media/internal.h"
+#ifdef TELA_BACKEND_VULKAN
+#include "gpu/memory_plan.h"
+#else
 #include "gpu/profile.h"
+#endif
 #include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -309,6 +313,7 @@ void MemoryFrameSink::finish() {
   finished_ = true;
 }
 
+#ifndef TELA_BACKEND_VULKAN
 SpillFrameSource::SpillFrameSource(std::span<const SpillRange> ranges, int frames, int width, int height, double fps)
     : ranges_(ranges.begin(), ranges.end()),
       frames_(frames),
@@ -360,6 +365,7 @@ void SpillFrameSink::finish() {
   open_ = false;
   finished_ = true;
 }
+#endif
 
 void AudioAttachSink::open(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
                            int fps_num, int fps_den) {

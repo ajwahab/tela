@@ -3,7 +3,11 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#ifdef TELA_BACKEND_VULKAN
+#include "gpu/memory_plan.h"
+#else
 #include "gpu/profile.h"
+#endif
 #include "engine/inpaint.h"
 #include "models/common/fit.h"
 

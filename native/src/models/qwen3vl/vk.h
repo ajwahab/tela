@@ -4,8 +4,8 @@
 #include "core/safetensors.h"
 #include "core/vk.h"
 #include "kernels/vk/ops.h"
-#include "models/common/tokenizer.h"
 #include "nn/vk.h"
+#include "text/tokenizer.h"
 
 #include <array>
 #include <cstdint>
@@ -90,7 +90,7 @@ class Encoder {
                            vk_nn::KVCache* kv_cache = nullptr) const;
 
   MultimodalOutput encode_multimodal(vk::Context& ctx, vk_ops::Kernels& ops,
-                                     const text_encoder::Tokenizer& tokenizer, std::span<const Picture> sheets,
+                                     const text::Tokenizer& tokenizer, std::span<const Picture> sheets,
                                      std::string_view prompt,
                                      std::string_view picture_label = "<Picture %d>: ") const;
 

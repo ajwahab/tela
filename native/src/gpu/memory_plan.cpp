@@ -298,4 +298,13 @@ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::H
       fit.is_ownership ? "" : "or ", fit.is_ownership ? ", or raise --ram-budget" : ""));
 }
 
+#ifdef TELA_BACKEND_VULKAN
+void require_host_memory(std::size_t need_bytes, std::string_view label) {
+  if (need_bytes == 0) return;
+  const os::HostCapacity cap = os::host_capacity();
+  verify_host_fit(need_bytes, label, cap.memory, cap.budget_cap_bytes, nullptr, cap.cgroup_available_bytes,
+                  os::process_private_rss_bytes());
+}
+#endif
+
 }  // namespace tela::gpu
