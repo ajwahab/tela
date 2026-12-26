@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <mutex>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1446,4 +1448,72 @@ void Batch::submit() {
   finish_tracks();
 }
 
+}  // namespace tela::vk
+
+namespace tela::os {
+namespace {
+
+struct VkRamBudgetState {
+  struct Entry {
+    std::uint64_t id = 0;
+    std::optional<std::size_t> value;
+  };
+  std::mutex mu;
+  std::uint64_t next_id = 0;
+  std::vector<Entry> stack{Entry{}};
+};
+
+VkRamBudgetState& vk_ram_budget_state() noexcept {
+  static VkRamBudgetState state;
+  return state;
 }
+
+void pop_vk_ram_scope(std::uint64_t& token, bool commit_scope) noexcept {
+  if (!token) return;
+  auto& st = vk_ram_budget_state();
+  std::lock_guard lock(st.mu);
+  if (const auto it = std::ranges::find(st.stack, token, &VkRamBudgetState::Entry::id);
+      it != st.stack.end() && it != st.stack.begin()) {
+    if (commit_scope) st.stack[0].value = it->value;
+    st.stack.erase(it);
+  }
+  token = 0;
+}
+
+}  // namespace
+
+std::size_t currently_pinned_bytes() noexcept { return 0; }
+
+std::optional<std::size_t> explicit_host_ram_budget_bytes() noexcept {
+  auto& st = vk_ram_budget_state();
+  std::lock_guard lock(st.mu);
+  return st.stack.back().value;
+}
+
+std::size_t host_ram_budget_bytes() noexcept {
+  return explicit_host_ram_budget_bytes().value_or(host_ram_env_bytes());
+}
+
+void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
+  auto& st = vk_ram_budget_state();
+  std::lock_guard lock(st.mu);
+  st.stack[0].value = bytes;
+}
+
+void clear_host_ram_budget_bytes() noexcept {
+  auto& st = vk_ram_budget_state();
+  std::lock_guard lock(st.mu);
+  st.stack[0].value.reset();
+}
+
+ScopedRamBudget::ScopedRamBudget(std::optional<std::size_t> next_bytes, bool apply) noexcept {
+  if (!apply) return;
+  auto& st = vk_ram_budget_state();
+  std::lock_guard lock(st.mu);
+  st.stack.push_back({token_ = ++st.next_id, next_bytes});
+}
+
+void ScopedRamBudget::commit() noexcept { pop_vk_ram_scope(token_, true); }
+ScopedRamBudget::~ScopedRamBudget() noexcept { pop_vk_ram_scope(token_, false); }
+
+}  // namespace tela::os
