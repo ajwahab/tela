@@ -1009,8 +1009,15 @@ int main() {
       const auto one_beat = engine::split_prompt_for_windows("Beat A\n||\n   ", p2);
       check::require(one_beat.had_separator && one_beat.beat_count == 1 && one_beat.texts.empty(),
                      "separator with only 1 non-empty beat reports had_separator and empty texts");
-      check::require(engine::split_prompt_for_windows("Line1\n(at 0.5 s) A | B\n(at 4.0 s) C", p2).texts.empty(),
-                     "multiline prompt without || is never silently rewritten");
+      check::require(engine::split_prompt_for_windows("Line1\nA | B\nC", p2).texts.empty(),
+                     "multiline prompt without || or time cues is never split on single |");
+      const auto timed_ml = engine::split_prompt_for_windows("Line1\n(at 0.5 s) A | B\n(at 4.0 s) C", p2);
+      check::require(timed_ml.sliced_by_time && !timed_ml.had_separator && timed_ml.texts.size() == 2 &&
+                         timed_ml.texts[0].find("A | B") != std::string::npos &&
+                         timed_ml.texts[0].find(") C") == std::string::npos &&
+                         timed_ml.texts[1].find("A | B") != std::string::npos &&
+                         timed_ml.texts[1].find(") C") != std::string::npos,
+                     "multiline time-cued prompt slices by time without splitting on single |");
 
       const int long_f = 175, long_t = 52;
       tela_inputs lin = inputs;

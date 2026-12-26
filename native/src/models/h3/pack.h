@@ -95,6 +95,7 @@ struct PromptBeats {
   std::vector<std::string> texts;
   int beat_count = 0;
   bool had_separator = false;
+  bool sliced_by_time = false;
 };
 
 std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSchedule& schedule);

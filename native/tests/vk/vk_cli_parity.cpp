@@ -135,6 +135,91 @@ void test_unit_parsers() {
     const auto one_beat = rh::split_window_prompts("Beat A\n||\n   ", true);
     require(one_beat.size() == 1 && one_beat[0] == "Beat A\n||\n   ", "single non-empty beat falls back to full");
 
+    {
+      const auto w3 = rh::plan_h3_windows(22, 12, 9, rh::WindowScheduleSpec{4, 2}, 122);
+      require(w3.size() == 3, "73f with 39f window and 9f overlap yields 3 windows");
+      const std::string structured =
+          "subject_definitions:\n"
+          "<Subject 1> is the beaver in <Picture 1>.\n\n"
+          "summary:\n"
+          "A beaver grooms, looks at the camera, then scampers away.\n\n"
+          "detailed_description:\n"
+          "The camera stays steady throughout.\n\n"
+          "[Shot 1] The shot begins from <Picture 1>. <Subject 1> grooms its belly.\n"
+          "At 00:01.000, <Subject 1> stops grooming, and looks at the camera.\n"
+          "At 00:02.000, <Subject 1> scampers out of frame on all fours.\n\n"
+          "overall_soundscape:\n"
+          "Nature sounds with a babbling brook.\n";
+      const auto ts = rh::split_window_prompts_for_spans(structured, w3, 24.0, false);
+      require(ts.sliced_by_time && !ts.had_separator && ts.texts.size() == 3,
+              "structured time-cued prompt must slice into 3 window prompts");
+      // Window 0 [0.000, 1.625): keeps grooming + 00:01.000, drops 00:02.000.
+      require(ts.texts[0].find("subject_definitions:") != std::string::npos &&
+                  ts.texts[0].find("overall_soundscape:") != std::string::npos &&
+                  ts.texts[0].find("grooms its belly") != std::string::npos &&
+                  ts.texts[0].find("At 00:01.000, <Subject 1> stops grooming") != std::string::npos &&
+                  ts.texts[0].find("scampers out of frame") == std::string::npos,
+              "window 0 keeps [0, 1.625) cues and drops 00:02.000: " + ts.texts[0]);
+      // Window 1 [0.7083, 2.3333): keeps grooming + rebased 00:00.292 + rebased 00:01.292.
+      require(ts.texts[1].find("grooms its belly") != std::string::npos &&
+                  ts.texts[1].find("At 00:00.292, <Subject 1> stops grooming") != std::string::npos &&
+                  ts.texts[1].find("At 00:01.292, <Subject 1> scampers out of frame") != std::string::npos,
+              "window 1 rebases 1.0s->0.292s and 2.0s->1.292s: " + ts.texts[1]);
+      // Window 2 [1.4167, 3.0417): drops grooming, preserves [Shot 1], rebases 1.0s->0.000s and 2.0s->0.583s.
+      require(ts.texts[2].find("grooms its belly") == std::string::npos &&
+                  ts.texts[2].find("[Shot 1] At 00:00.000, <Subject 1> stops grooming") != std::string::npos &&
+                  ts.texts[2].find("At 00:00.583, <Subject 1> scampers out of frame") != std::string::npos &&
+                  ts.texts[2].find("overall_soundscape:") != std::string::npos,
+              "window 2 drops finished grooming, preserves [Shot 1], rebases 2.0s->0.583s: " + ts.texts[2]);
+
+      // Inline (at X.Y s) cues preserve preamble, suffix, and non-cue mentions ("pulls back by 0.5 s").
+      const std::string inline_p =
+          "Realistic selfie in daylight. "
+          "(at 0.0 s) Lips pushed into a pout. "
+          "(at 1.0 s) Brows lowering. "
+          "(at 2.0 s) Singing loudly. "
+          "The camera pulls back by 0.5 s and stays steady.";
+      const auto inl = rh::split_window_prompts_for_spans(inline_p, w3, 24.0, true);
+      require(inl.sliced_by_time && inl.texts.size() == 3, "inline (at X s) prompt slices across 3 windows");
+      require(inl.texts[0].find("Realistic selfie in daylight.") != std::string::npos &&
+                  inl.texts[0].find("(at 0.0 s) Lips pushed into a pout.") != std::string::npos &&
+                  inl.texts[0].find("(at 1.0 s) Brows lowering.") != std::string::npos &&
+                  inl.texts[0].find("Singing loudly") == std::string::npos &&
+                  inl.texts[0].find("pulls back by 0.5 s") != std::string::npos,
+              "inline window 0 drops 2.0s cue and keeps shared preamble/suffix: " + inl.texts[0]);
+      require(inl.texts[2].find("Realistic selfie in daylight.") != std::string::npos &&
+                  inl.texts[2].find("Lips pushed into a pout") == std::string::npos &&
+                  inl.texts[2].find("(at 0.0 s) Brows lowering.") != std::string::npos &&
+                  inl.texts[2].find("(at 0.6 s) Singing loudly.") != std::string::npos &&
+                  inl.texts[2].find("pulls back by 0.5 s") != std::string::npos,
+              "inline window 2 drops 0.0s cue and rebases remaining cues: " + inl.texts[2]);
+
+      // Explicit ranges and anti-false-positive checks.
+      const std::string ranged =
+          "00:00-00:01: First action.\n"
+          "00:01-00:03: Second action.\n";
+      const auto rng_res = rh::split_window_prompts_for_spans(ranged, w3, 24.0, true);
+      require(rng_res.sliced_by_time && rng_res.texts.size() == 3 &&
+                  rng_res.texts[0].find("First action") != std::string::npos &&
+                  rng_res.texts[0].find("Second action") != std::string::npos &&
+                  rng_res.texts[2].find("First action") == std::string::npos &&
+                  rng_res.texts[2].find("00:00-00:01.6: Second action") != std::string::npos,
+              "range cues filter and clamp to window bounds: " + rng_res.texts[2]);
+
+      const std::string false_pos =
+          "Shot at 10:00 AM in 16:9 with a 35mm lens. Camera pulls back by 0.5 s over a 3-second clip (S1) [1].";
+      const auto fp_res = rh::split_window_prompts_for_spans(false_pos, w3, 24.0, true);
+      require(!fp_res.sliced_by_time && fp_res.texts.empty(), "non-cue numbers/times must not trigger slicing");
+
+      // Explicit || beats still take precedence over time cues inside beats.
+      const std::string explicit_beats = "At 00:01.000, Beat A || At 00:02.000, Beat B";
+      const auto eb_res = rh::split_window_prompts_for_spans(explicit_beats, w3, 24.0, true);
+      require(eb_res.had_separator && !eb_res.sliced_by_time && eb_res.texts.size() == 3 &&
+                  eb_res.texts[0] == "At 00:01.000, Beat A" && eb_res.texts[1] == "At 00:02.000, Beat B" &&
+                  eb_res.texts[2] == "At 00:02.000, Beat B",
+              "explicit || beats must take precedence over time-cue slicing");
+    }
+
     const auto wb_auto = rh::parse_window_blend("auto");
     const auto wb_avg = rh::parse_window_blend("average");
     const auto wb_pin = rh::parse_window_blend("pin");
@@ -623,6 +708,13 @@ void test_cli_binary(const fs::path& bin) {
                   "--window-blend", "warmup:4:5", "--save-request", warm_req.string()});
         require(cw == 0, "render --window-blend warmup:4:5 dry-run failed: " + ow);
         require_contains("dry-run reports blend=warmup:4:5", ow, "blend=warmup:4:5");
+        const auto [ct, ot] = run_tela(
+            bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
+                  "--sampler", "lcm", "--frames", "72", "--window-frames", "24", "--window-overlap", "9",
+                  "--window-rope", "global", "--window-blend", "warmup:4:5",
+                  "--prompt", "Beaver grooms.\nAt 00:01.000, stops.\nAt 00:02.000, leaves."});
+        require(ct == 0, "render time-sliced prompt dry-run failed: " + ot);
+        require_contains("dry-run reports prompts=time-sliced(3)", ot, "prompts=time-sliced(3)");
         const auto [cw_rt, ow_rt] = run_tela(
             bin, {"render", "--request", warm_req.string(), "--models", empty_dir.string(), "--dry-run", "--explain"});
         require(cw_rt == 0, "render --request roundtrip of window_blend failed: " + ow_rt);

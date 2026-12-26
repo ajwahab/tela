@@ -1169,14 +1169,17 @@ void test_convrot_and_h3_video_vae(tela::vk::Context& ctx, tela::vk_ops::Kernels
   push_f("decoder.norm_out.bias", {d}, 0.0f);
   push_f("decoder.proj_out.weight", {pdim, d}, 0.05f);
   push_f("decoder.proj_out.bias", {pdim}, 0.0f);
-  push_f("decoder.transformer_blocks.0.norm1.weight", {d}, 0.5f);
-  push_f("decoder.transformer_blocks.0.scale1", {d}, 0.5f);
-  push_f("decoder.transformer_blocks.0.norm2.weight", {d}, 0.5f);
-  push_f("decoder.transformer_blocks.0.scale2", {d}, 0.5f);
-  push_i8("decoder.transformer_blocks.0.attn.to_qkv", 3 * d, d);
-  push_i8("decoder.transformer_blocks.0.attn.to_out", d, d);
-  push_i8("decoder.transformer_blocks.0.ff.w1", 2 * ff, d);
-  push_i8("decoder.transformer_blocks.0.ff.w2", d, ff);
+  for (int blk = 0; blk < 2; ++blk) {
+    const std::string p = "decoder.transformer_blocks." + std::to_string(blk) + ".";
+    push_f(p + "norm1.weight", {d}, 0.5f);
+    push_f(p + "scale1", {d}, 0.5f);
+    push_f(p + "norm2.weight", {d}, 0.5f);
+    push_f(p + "scale2", {d}, 0.5f);
+    push_i8(p + "attn.to_qkv", 3 * d, d);
+    push_i8(p + "attn.to_out", d, d);
+    push_i8(p + "ff.w1", 2 * ff, d);
+    push_i8(p + "ff.w2", d, ff);
+  }
 
   const auto tmp = std::filesystem::temp_directory_path() /
                    ("tela_vk_vvae_" + std::to_string(tela::os::process_id()) + ".safetensors");
@@ -1187,14 +1190,21 @@ void test_convrot_and_h3_video_vae(tela::vk::Context& ctx, tela::vk_ops::Kernels
   std::error_code ec;
   std::filesystem::remove(tmp, ec);
 
-  check_cond(vdec.config().is_int8 && vdec.config().convrot && vdec.config().rope_pairs == 24,
+  check_cond(vdec.config().is_int8 && vdec.config().convrot && vdec.config().rope_pairs == 24 &&
+                 vdec.config().layers == 2,
              "h3_vae_vk VideoDecoder config mismatch");
   const auto lat = rand_f32(rng, std::size_t(lc) * 5 * 2 * 2, 0.5f);
   const auto rgb1 = vdec.decode_rgb24(ctx, ops, lat, 5, 2, 2);
   const auto rgb2 = vdec.decode_rgb24(ctx, ops, lat, 5, 2, 2);
   check_cond(rgb1.size() == std::size_t(17) * (2 * ps) * (2 * ps) * 3u && rgb1 == rgb2,
              "h3_vae_vk VideoDecoder output mismatch");
-  std::printf("  PASS %-34s frames=17 rgb=%zux3\n", "h3_vae_vk VideoDecoder i8+convrot", rgb1.size() / 3u);
+  // Multi-chunk decode (lat_t=12 -> 39 frames across 2 temporal chunks) with per-block batch submissions.
+  const auto lat12 = rand_f32(rng, std::size_t(lc) * 12 * 2 * 2, 0.5f);
+  const auto rgb12a = vdec.decode_rgb24(ctx, ops, lat12, 12, 2, 2);
+  const auto rgb12b = vdec.decode_rgb24(ctx, ops, lat12, 12, 2, 2);
+  check_cond(rgb12a.size() == std::size_t(39) * (2 * ps) * (2 * ps) * 3u && rgb12a == rgb12b,
+             "h3_vae_vk VideoDecoder multi-chunk decode mismatch");
+  std::printf("  PASS %-34s frames=17/39 layers=2 rgb=%zux3\n", "h3_vae_vk VideoDecoder i8+convrot", rgb12a.size() / 3u);
 }
 
 void test_attn_spark(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {

@@ -359,7 +359,9 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
   }
   const double sp_ms = since_ms(sp_t0);
   s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
-  log("context_window_prompts", std::format("windows={} ms={:.1f}", win_prompts.size(), sp_ms));
+  log("context_window_prompts",
+      std::format("windows={} mode={} ms={:.1f}", win_prompts.size(),
+                  beats.sliced_by_time ? "time_cues" : (beats.had_separator ? "beats" : "scoped_refs"), sp_ms));
   return win_prompts;
 }
 

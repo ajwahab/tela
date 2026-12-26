@@ -372,6 +372,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/models/common/sampler_vk.cpp
     src/models/common/tokenizer.cpp
     src/models/common/tokenizer_load.cpp
+    src/models/common/window_prompt.cpp
     src/models/qwen3vl/vk.cpp
     src/models/diffusion_vk.cpp
     src/models/relayvsr/vk.cpp
@@ -711,6 +712,7 @@ add_library(tela_common STATIC
   src/models/common/blob_store.cpp
   src/models/common/dial.cpp
   src/models/common/graph.cpp
+  src/models/common/window_prompt.cpp
   src/models/common/horizon_basis.cu
   src/models/common/liteca.cpp
   src/models/common/liteca.cu

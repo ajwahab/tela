@@ -1,6 +1,7 @@
 #include "models/h3/pack.h"
 
 #include "engine/inpaint.h"
+#include "models/common/window_prompt.h"
 #include "models/h3/layout.h"
 
 #include <algorithm>
@@ -1254,41 +1255,14 @@ std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSch
 PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan, bool allow_single_pipe) {
   const std::size_t n_win = plan.windows.size();
   if (n_win <= 1 || prompt.empty()) return {};
-
-  auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
-  auto next_sep = [&](std::size_t from, bool single_pipe) -> std::pair<std::size_t, std::size_t> {
-    if (single_pipe) {
-      const std::size_t p = prompt.find(" | ", from);
-      return p == std::string_view::npos ? std::pair{p, std::size_t(0)} : std::pair{p, std::size_t(3)};
-    }
-    for (std::size_t i = std::max(from, std::size_t(1)); i + 2 < prompt.size(); ++i)
-      if (prompt[i] == '|' && prompt[i + 1] == '|' && is_ws(prompt[i - 1]) && is_ws(prompt[i + 2]))
-        return {i, std::size_t(2)};
-    return {std::string_view::npos, std::size_t(0)};
-  };
-
-  bool single_pipe = false;
-  if (next_sep(0, false).first == std::string_view::npos) {
-    if (!allow_single_pipe || prompt.find('\n') != std::string_view::npos ||
-        prompt.find('\r') != std::string_view::npos || next_sep(0, true).first == std::string_view::npos)
-      return {};
-    single_pipe = true;
+  std::vector<window_prompt::TimeSpan> spans;
+  spans.reserve(n_win);
+  for (const Window& w : plan.windows) {
+    spans.push_back({double(pixel_frame_start(w.video_begin)) / 24.0,
+                     double(pixel_frame_start(w.video_begin + w.video_len)) / 24.0});
   }
-
-  std::vector<std::string> parts;
-  for (std::size_t pos = 0; pos <= prompt.size();) {
-    const auto [at, len] = next_sep(pos, single_pipe);
-    const std::string_view seg =
-        parse::trim(at == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, at - pos));
-    if (!seg.empty()) parts.push_back(std::string(seg));
-    if (at == std::string_view::npos) break;
-    pos = at + len;
-  }
-  PromptBeats out{{}, int(parts.size()), true};
-  if (parts.size() < 2) return out;
-  out.texts.resize(n_win);
-  for (std::size_t wi = 0; wi < n_win; ++wi) out.texts[wi] = parts[std::min(wi, parts.size() - 1)];
-  return out;
+  window_prompt::SplitResult res = window_prompt::split(prompt, spans, allow_single_pipe);
+  return {std::move(res.texts), res.beat_count, res.had_separator, res.sliced_by_time};
 }
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c) {

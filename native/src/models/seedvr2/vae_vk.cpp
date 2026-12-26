@@ -219,43 +219,55 @@ std::vector<std::uint8_t> Decoder::decode_rgb24(vk::Context& ctx, vk_ops::Kernel
   {
     vk::Batch b(ctx);
     rec_conv3(b, ops, vk_ops::whole(d_in), conv_in_, cur, cur_t, cur_h, cur_w);
-    b.barrier();
-    for (const auto& r : mid_res_) rec_res3(b, ops, cur, tmp0, tmp1, r, cur_t, cur_h, cur_w, cfg_.eps);
-    for (const auto& stg : up_stages_) {
-      for (const auto& r : stg.resnets) rec_res3(b, ops, cur, tmp0, tmp1, r, cur_t, cur_h, cur_w, cfg_.eps);
-      if (stg.has_upsample) {
-        const int c_in = stg.upsample_conv.in_c;
-        const int c_out = stg.upsample_conv.out_c;
-        if (c_out == c_in * 4 || c_out == c_in * 8) {
-          rec_conv3(b, ops, cur, stg.upsample_conv, tmp0, cur_t, cur_h, cur_w);
-          b.barrier();
-          const int rt = stg.temporal_up;
-          const bool drop_head = (rt == 2 && cur_t > 1);
-          const int out_t = rt == 2 ? (drop_head ? cur_t * 2 - 1 : cur_t * 2) : cur_t;
-          const int out_h = cur_h * 2;
-          const int out_w = cur_w * 2;
-          ops.record_pixel_shuffle(b, vk_ops::slice(tmp0, 0u, std::size_t(c_out) * cur_t * cur_h * cur_w * sizeof(float)),
-                                   vk_ops::slice(tmp1, 0u, std::size_t(c_in) * out_t * out_h * out_w * sizeof(float)),
-                                   {c_out, cur_t, cur_h, cur_w, rt, 2, 2, drop_head ? 1 : 0});
-          b.barrier();
-          std::swap(cur, tmp1);
-          cur_t = out_t;
-          cur_h = out_h;
-          cur_w = out_w;
-        } else {
-          const std::size_t in_bytes = std::size_t(c_in) * cur_t * cur_h * cur_w * sizeof(float);
-          const std::size_t up_bytes = in_bytes * 4u;
-          ops.record_upsample2x(b, vk_ops::slice(cur, 0u, in_bytes), vk_ops::slice(tmp0, 0u, up_bytes), cur_t, c_in,
-                                cur_h, cur_w);
-          b.barrier();
-          cur_h *= 2;
-          cur_w *= 2;
-          rec_conv3(b, ops, tmp0, stg.upsample_conv, tmp1, cur_t, cur_h, cur_w);
-          b.barrier();
-          std::swap(cur, tmp1);
-        }
+    b.submit();
+  }
+  for (const auto& r : mid_res_) {
+    vk::Batch b(ctx);
+    rec_res3(b, ops, cur, tmp0, tmp1, r, cur_t, cur_h, cur_w, cfg_.eps);
+    b.submit();
+  }
+  for (const auto& stg : up_stages_) {
+    for (const auto& r : stg.resnets) {
+      vk::Batch b(ctx);
+      rec_res3(b, ops, cur, tmp0, tmp1, r, cur_t, cur_h, cur_w, cfg_.eps);
+      b.submit();
+    }
+    if (stg.has_upsample) {
+      vk::Batch b(ctx);
+      const int c_in = stg.upsample_conv.in_c;
+      const int c_out = stg.upsample_conv.out_c;
+      if (c_out == c_in * 4 || c_out == c_in * 8) {
+        rec_conv3(b, ops, cur, stg.upsample_conv, tmp0, cur_t, cur_h, cur_w);
+        b.barrier();
+        const int rt = stg.temporal_up;
+        const bool drop_head = (rt == 2 && cur_t > 1);
+        const int out_t = rt == 2 ? (drop_head ? cur_t * 2 - 1 : cur_t * 2) : cur_t;
+        const int out_h = cur_h * 2;
+        const int out_w = cur_w * 2;
+        ops.record_pixel_shuffle(b, vk_ops::slice(tmp0, 0u, std::size_t(c_out) * cur_t * cur_h * cur_w * sizeof(float)),
+                                 vk_ops::slice(tmp1, 0u, std::size_t(c_in) * out_t * out_h * out_w * sizeof(float)),
+                                 {c_out, cur_t, cur_h, cur_w, rt, 2, 2, drop_head ? 1 : 0});
+        b.submit();
+        std::swap(cur, tmp1);
+        cur_t = out_t;
+        cur_h = out_h;
+        cur_w = out_w;
+      } else {
+        const std::size_t in_bytes = std::size_t(c_in) * cur_t * cur_h * cur_w * sizeof(float);
+        const std::size_t up_bytes = in_bytes * 4u;
+        ops.record_upsample2x(b, vk_ops::slice(cur, 0u, in_bytes), vk_ops::slice(tmp0, 0u, up_bytes), cur_t, c_in,
+                              cur_h, cur_w);
+        b.barrier();
+        cur_h *= 2;
+        cur_w *= 2;
+        rec_conv3(b, ops, tmp0, stg.upsample_conv, tmp1, cur_t, cur_h, cur_w);
+        b.submit();
+        std::swap(cur, tmp1);
       }
     }
+  }
+  {
+    vk::Batch b(ctx);
     rec_norm_cthw(b, ops, cur, norm_out_, tmp0, cur_t, cur_h, cur_w, cfg_.eps, true);
     b.barrier();
     rec_conv3(b, ops, tmp0, conv_out_, tmp1, cur_t, cur_h, cur_w);
