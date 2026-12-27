@@ -67,6 +67,9 @@ struct NormSliceParams {
   int scale_off_elems = 0;
   int gate_off_elems = 0;
   bool mod_bf16 = false;
+  bool write_back_x = false;
+  bool res_unit_gate = false;
+  bool res_tanh_gate = false;
 };
 
 struct GatedAddSliceParams {
@@ -232,8 +235,21 @@ class Kernels {
   void record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b,
                         const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
 
+  void record_gemm_bf16_add(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b, vk::BufferBinding c, int m,
+                            int n, int k, float alpha = 1.0f);
+
   void record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i8, vk::BufferBinding scale,
                         const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
+
+  void record_gemm_int8_convrot(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i8, vk::BufferBinding scale,
+                                const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
+
+  void record_gemm_w4a8(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding w_packed, vk::BufferBinding s_rel,
+                        vk::BufferBinding s_channel, vk::BufferBinding codebook, const vk::BufferBinding* bias,
+                        vk::BufferBinding c, int m, int n, int k, int group_size, bool fuse_convrot256 = false);
+
+  void record_quant_act_i8(vk::Batch& batch, vk::BufferBinding x_bf16, vk::BufferBinding out_i8,
+                           vk::BufferBinding out_scale, int rows, int cols, bool fuse_convrot256 = false);
 
   void record_gemm_int8_coop(vk::Batch& batch, vk::BufferBinding a_i8, vk::BufferBinding b_i8,
                              vk::BufferBinding act_scale, vk::BufferBinding w_scale, const vk::BufferBinding* bias,
@@ -277,16 +293,17 @@ class Kernels {
                            const Rope3dParams& params);
 
   void record_hadamard_smooth_bf16(vk::Batch& batch, vk::BufferBinding x_bf16,
-                                   const vk::BufferBinding* smooth_bf16, vk::BufferBinding out_f32,
-                                   int rows, int cols, int group_size);
+                                   const vk::BufferBinding* smooth_bf16, vk::BufferBinding out_buf,
+                                   int rows, int cols, int group_size, bool out_bf16 = false);
 
   void record_convrot256_bf16(vk::Batch& batch, vk::BufferBinding x_bf16, vk::BufferBinding y_bf16, int rows,
                               int cols);
 
-  void record_gemm_w4a4_bf16(vk::Batch& batch, vk::BufferBinding x_rot_f32, vk::BufferBinding q_w_u8,
+  void record_gemm_w4a4_bf16(vk::Batch& batch, vk::BufferBinding x_rot, vk::BufferBinding q_w_u8,
                              vk::BufferBinding w_scale_f16, const vk::BufferBinding* lora_t_bf16,
                              const vk::BufferBinding* lora_up_bf16, const vk::BufferBinding* bias_bf16,
-                             vk::BufferBinding out_bf16, int m, int n, int k, int group_size, int rank);
+                             vk::BufferBinding out_bf16, int m, int n, int k, int group_size, int rank,
+                             bool x_is_bf16 = false);
 
   void record_rmsnorm_heads_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding weight, int rows,
                                  int head_dim, float eps = 1e-6f);
@@ -425,18 +442,38 @@ class Kernels {
 
  private:
   vk::BufferBinding dummy_binding() const noexcept { return whole(dummy_); }
+  vk::ComputePipeline& ensure_pipeline(vk::ComputePipeline& slot, std::span<const std::uint32_t> spirv,
+                                       std::uint32_t bindings, std::uint32_t push_bytes,
+                                       std::uint32_t req_sg = 0);
+  void ensure_i8_workspace(vk::Batch& batch, std::size_t act_bytes, std::size_t scale_bytes);
+
+  struct I8ActCache {
+    std::uint64_t batch_id = 0;
+    std::uint64_t epoch = 0;
+    const vk::Buffer* a_buf = nullptr;
+    std::size_t a_off = 0;
+    int m = 0;
+    int k = 0;
+    bool convrot = false;
+    bool valid = false;
+  };
 
   vk::ComputePipeline gemm_bf16_;
   vk::ComputePipeline gemm_bf16_coop_;
   vk::ComputePipeline gemm_int8_;
   vk::ComputePipeline gemm_w8a16_coop_;
   vk::ComputePipeline gemm_int8_coop_;
+  vk::ComputePipeline gemm_w8a8_coop_;
+  vk::ComputePipeline gemm_w4a8_bf16_;
+  vk::ComputePipeline gemm_w4a8_coop_;
   vk::ComputePipeline gemm_int4_;
   vk::ComputePipeline gemm_w4a16_coop_;
   vk::ComputePipeline gemm_nvfp4_;
   vk::ComputePipeline gemm_nvfp4_coop_;
   vk::ComputePipeline gemm_fp16_;
   vk::ComputePipeline gemm_fp16_coop_;
+  vk::ComputePipeline gemm_skinny_;
+  vk::ComputePipeline quant_act_i8_;
   vk::ComputePipeline qkv_split_bf16_;
   vk::ComputePipeline rmsnorm_bf16_;
   vk::ComputePipeline layernorm_bf16_;
@@ -469,6 +506,7 @@ class Kernels {
   vk::ComputePipeline conv3d_bf16_;
   vk::ComputePipeline conv3d_bf16_coop_;
   vk::ComputePipeline conv1d_f32_;
+  vk::ComputePipeline conv1d_bf16_coop_;
   vk::ComputePipeline alias_free_snake_f32_;
   vk::ComputePipeline audio_elt_f32_;
   vk::ComputePipeline pixel_shuffle_f32_;
@@ -479,6 +517,10 @@ class Kernels {
   vk::Context* ctx_ = nullptr;
   vk::Buffer dummy_;
   vk::Buffer spark_k_means_buf_;
+  vk::Buffer i8_act_buf_;
+  vk::Buffer i8_scale_buf_;
+  I8ActCache i8_cache_{};
+  bool i8_buf_used_ = false;
   bool has_coop_mat_fp16_ = false;
   bool has_coop_mat_int8_ = false;
 };

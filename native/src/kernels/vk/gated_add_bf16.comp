@@ -29,12 +29,10 @@ uint f32_to_bf16_bits(float x) {
 
 void main() {
   uint pairs = pc.cols >> 1u;
-  uint total = pc.rows * pairs;
-  uint idx = gl_GlobalInvocationID.x;
-  if (idx >= total) return;
+  uint p = gl_GlobalInvocationID.x;
+  uint r = gl_WorkGroupID.y;
+  if (p >= pairs || r >= pc.rows) return;
 
-  uint r = idx / pairs;
-  uint p = idx - r * pairs;
   float g0, g1;
   if ((pc.flags & 2u) != 0u) {
     uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];

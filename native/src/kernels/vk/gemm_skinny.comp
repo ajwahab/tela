@@ -1,0 +1,175 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// High-bandwidth skinny-M / GEMV shader for M <= 8 across BF16 (mode 0), INT8 (mode 1),
+// INT4 (mode 2), and NVFP4 (mode 3). Each subgroup reduces 2 adjacent output columns (1 BF16 pair)
+// across K using coalesced loads and subgroupAdd.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { uint a_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { uint b_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufScale { uint scale_words[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufBias { uint bias_words[]; };
+layout(set = 0, binding = 4, std430) buffer BufC { uint c_words[]; };
+
+layout(push_constant) uniform Push {
+  uint m;
+  uint n;
+  uint k;
+  uint mode;        // 0: bf16, 1: int8, 2: int4, 3: nvfp4
+  uint group_size;  // int4 group_size
+  float global_scale; // nvfp4 global_scale or bf16 add_scale (when flags & 2)
+  uint flags;       // bit 0: has_bias, bit 1: add_to_c (c += global_scale * acc)
+} pc;
+
+const float E2M1_LUT[16] = float[16](
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+);
+
+float lo_bf16(uint w) { return uintBitsToFloat((w & 0xFFFFu) << 16u); }
+float hi_bf16(uint w) { return uintBitsToFloat((w >> 16u) << 16u); }
+
+float decode_ue4m3(uint code) {
+  uint c = code & 0x7Fu;
+  if (c == 0x7Fu) return uintBitsToFloat(0x7FC00000u);
+  uint exp = (c >> 3u) & 0xFu;
+  uint mant = c & 0x7u;
+  if (exp == 0u) return float(mant) * (1.0 / 512.0);
+  return uintBitsToFloat(((exp + 120u) << 23u) | (mant << 20u));
+}
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.y;
+  uint pair_idx = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+  uint n_half = pc.n >> 1u;
+  if (row >= pc.m || pair_idx >= n_half) return;
+
+  uint col0 = pair_idx * 2u;
+  uint col1 = col0 + 1u;
+  uint lane = gl_SubgroupInvocationID;
+  uint sg_sz = gl_SubgroupSize;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+
+  if (pc.mode == 0u) {
+    uint k_half = pc.k >> 1u;
+    uint a_base = row * k_half;
+    uint b0_base = col0 * k_half;
+    uint b1_base = col1 * k_half;
+    for (uint p = lane; p < k_half; p += sg_sz) {
+      uint aw = a_words[a_base + p];
+      uint bw0 = b_words[b0_base + p];
+      uint bw1 = b_words[b1_base + p];
+      float a0 = lo_bf16(aw);
+      float a1 = hi_bf16(aw);
+      acc0 = fma(a0, lo_bf16(bw0), fma(a1, hi_bf16(bw0), acc0));
+      acc1 = fma(a0, lo_bf16(bw1), fma(a1, hi_bf16(bw1), acc1));
+    }
+  } else if (pc.mode == 1u) {
+    uint k_quad = pc.k >> 2u;
+    uint a_base = row * (pc.k >> 1u);
+    uint b0_base = col0 * k_quad;
+    uint b1_base = col1 * k_quad;
+    for (uint q = lane; q < k_quad; q += sg_sz) {
+      uint aw0 = a_words[a_base + q * 2u];
+      uint aw1 = a_words[a_base + q * 2u + 1u];
+      float a0 = lo_bf16(aw0), a1 = hi_bf16(aw0);
+      float a2 = lo_bf16(aw1), a3 = hi_bf16(aw1);
+      int bw0 = int(b_words[b0_base + q]);
+      int bw1 = int(b_words[b1_base + q]);
+      acc0 = fma(a0, float(bitfieldExtract(bw0, 0, 8)), acc0);
+      acc0 = fma(a1, float(bitfieldExtract(bw0, 8, 8)), acc0);
+      acc0 = fma(a2, float(bitfieldExtract(bw0, 16, 8)), acc0);
+      acc0 = fma(a3, float(bitfieldExtract(bw0, 24, 8)), acc0);
+      acc1 = fma(a0, float(bitfieldExtract(bw1, 0, 8)), acc1);
+      acc1 = fma(a1, float(bitfieldExtract(bw1, 8, 8)), acc1);
+      acc1 = fma(a2, float(bitfieldExtract(bw1, 16, 8)), acc1);
+      acc1 = fma(a3, float(bitfieldExtract(bw1, 24, 8)), acc1);
+    }
+  } else if (pc.mode == 2u) {
+    uint row_words = pc.k >> 3u;
+    uint groups_per_row = pc.k / pc.group_size;
+    uint a_base = row * (pc.k >> 1u);
+    uint b0_base = col0 * row_words;
+    uint b1_base = col1 * row_words;
+    for (uint wi = lane; wi < row_words; wi += sg_sz) {
+      uint g = (wi * 8u) / pc.group_size;
+      float sc0 = uintBitsToFloat(scale_words[col0 * groups_per_row + g]);
+      float sc1 = uintBitsToFloat(scale_words[col1 * groups_per_row + g]);
+      int qw0 = int(b_words[b0_base + wi]);
+      int qw1 = int(b_words[b1_base + wi]);
+      float s0 = 0.0, s1 = 0.0;
+      for (uint j = 0u; j < 4u; ++j) {
+        uint aw = a_words[a_base + wi * 4u + j];
+        float a0 = lo_bf16(aw), a1 = hi_bf16(aw);
+        int sh = int(j * 8u);
+        s0 = fma(a0, float(bitfieldExtract(qw0, sh, 4)), fma(a1, float(bitfieldExtract(qw0, sh + 4, 4)), s0));
+        s1 = fma(a0, float(bitfieldExtract(qw1, sh, 4)), fma(a1, float(bitfieldExtract(qw1, sh + 4, 4)), s1));
+      }
+      acc0 = fma(s0, sc0, acc0);
+      acc1 = fma(s1, sc1, acc1);
+    }
+  } else {
+    uint row_words = pc.k >> 3u;
+    uint blocks_per_row = pc.k >> 4u;
+    uint a_base = row * (pc.k >> 1u);
+    uint b0_base = col0 * row_words;
+    uint b1_base = col1 * row_words;
+    for (uint wi = lane; wi < row_words; wi += sg_sz) {
+      uint blk = wi >> 1u;
+      uint bs0_idx = col0 * blocks_per_row + blk;
+      uint bs1_idx = col1 * blocks_per_row + blk;
+      float sc0 = decode_ue4m3((scale_words[bs0_idx >> 2u] >> ((bs0_idx & 3u) * 8u)) & 0xFFu);
+      float sc1 = decode_ue4m3((scale_words[bs1_idx >> 2u] >> ((bs1_idx & 3u) * 8u)) & 0xFFu);
+      uint qw0 = b_words[b0_base + wi];
+      uint qw1 = b_words[b1_base + wi];
+      float s0 = 0.0, s1 = 0.0;
+      for (uint j = 0u; j < 4u; ++j) {
+        uint aw = a_words[a_base + wi * 4u + j];
+        float a0 = lo_bf16(aw), a1 = hi_bf16(aw);
+        uint sh = j * 8u;
+        s0 = fma(a0, E2M1_LUT[(qw0 >> sh) & 0xFu], fma(a1, E2M1_LUT[(qw0 >> (sh + 4u)) & 0xFu], s0));
+        s1 = fma(a0, E2M1_LUT[(qw1 >> sh) & 0xFu], fma(a1, E2M1_LUT[(qw1 >> (sh + 4u)) & 0xFu], s1));
+      }
+      acc0 = fma(s0, sc0, acc0);
+      acc1 = fma(s1, sc1, acc1);
+    }
+  }
+
+  float v0 = subgroupAdd(acc0);
+  float v1 = subgroupAdd(acc1);
+
+  if (lane == 0u) {
+    if (pc.mode == 1u) {
+      v0 *= uintBitsToFloat(scale_words[col0]);
+      v1 *= uintBitsToFloat(scale_words[col1]);
+    } else if (pc.mode == 3u) {
+      v0 *= pc.global_scale;
+      v1 *= pc.global_scale;
+    }
+    if ((pc.flags & 1u) != 0u) {
+      uint bw = bias_words[pair_idx];
+      v0 += lo_bf16(bw);
+      v1 += hi_bf16(bw);
+    }
+    uint out_idx = row * n_half + pair_idx;
+    if ((pc.flags & 2u) != 0u) {
+      uint cw = c_words[out_idx];
+      v0 = fma(v0, pc.global_scale, lo_bf16(cw));
+      v1 = fma(v1, pc.global_scale, hi_bf16(cw));
+    }
+    c_words[out_idx] = f32_to_bf16_bits(v0) | (f32_to_bf16_bits(v1) << 16u);
+  }
+}

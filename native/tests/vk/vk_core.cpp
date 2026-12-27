@@ -153,6 +153,48 @@ void test_arena_timer_batch(tela::vk::Context& ctx) {
     check_cond(c_got[i] == a_host[i], "batched upload / raw copy part A mismatch");
     check_cond(c_got[256 + i] == b_host[i], "batched upload / raw copy part B mismatch");
   }
+
+  // Test async command ring wraparound (> 4 submissions) + keep_alive ownership transfer.
+  tela::vk::Buffer ring_dst(ctx, 256 * sizeof(std::uint32_t), tela::vk::MemoryUsage::device_local);
+  for (int iter = 0; iter < 6; ++iter) {
+    std::vector<std::uint32_t> tmp_host(256);
+    for (std::size_t i = 0; i < 256; ++i) tmp_host[i] = static_cast<std::uint32_t>(iter * 1000u + i);
+    tela::vk::Buffer tmp_src(ctx, 256 * sizeof(std::uint32_t), tela::vk::MemoryUsage::device_local);
+    tmp_src.upload(ctx, tmp_host.data(), tmp_host.size() * sizeof(std::uint32_t));
+    tela::vk::Batch batch(ctx);
+    batch.copy_buffer_raw({&tmp_src, 0, tmp_src.size_bytes()}, {&ring_dst, 0, ring_dst.size_bytes()},
+                          ring_dst.size_bytes());
+    batch.keep_alive(std::move(tmp_src));
+    batch.submit_async();
+  }
+  ctx.wait_idle();
+  std::vector<std::uint32_t> ring_got(256, 0u);
+  ring_dst.download(ctx, ring_got.data(), ring_got.size() * sizeof(std::uint32_t));
+  for (std::size_t i = 0; i < 256; ++i) {
+    check_cond(ring_got[i] == static_cast<std::uint32_t>(5000u + i), "async ring / keep_alive mismatch");
+  }
+
+  // Test UploadScope exception unwinding: destination buffer destroyed before UploadScope unwinds
+  // must abort uncommitted upload commands instead of submitting DMA copies to freed buffers.
+  bool caught = false;
+  try {
+    auto up = ctx.batch_uploads();
+    tela::vk::Buffer doomed(ctx, 256 * sizeof(std::uint32_t), tela::vk::MemoryUsage::device_local);
+    doomed.upload(ctx, a_host.data(), a_host.size() * sizeof(std::uint32_t));
+    throw std::runtime_error("simulated loader failure mid-batch_uploads");
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  check_cond(caught, "UploadScope unwind test must catch");
+  // Verify context remains healthy for subsequent uploads and compute batches.
+  tela::vk::Buffer post_buf(ctx, 256 * sizeof(std::uint32_t), tela::vk::MemoryUsage::device_local);
+  {
+    auto up = ctx.batch_uploads();
+    post_buf.upload(ctx, b_host.data(), b_host.size() * sizeof(std::uint32_t));
+  }
+  std::vector<std::uint32_t> post_got(256, 0u);
+  post_buf.download(ctx, post_got.data(), post_got.size() * sizeof(std::uint32_t));
+  check_cond(post_got == b_host, "post-unwind upload mismatch");
 }
 
 void test_dtype_and_safetensors() {

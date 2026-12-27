@@ -5,13 +5,14 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer BufA { uint a_words[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufB { uint b_words[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufBias { uint bias_words[]; };
-layout(set = 0, binding = 3, std430) writeonly buffer BufC { uint c_words[]; };
+layout(set = 0, binding = 3, std430) buffer BufC { uint c_words[]; };
 
 layout(push_constant) uniform Push {
   uint m;
   uint n;
   uint k;
-  uint has_bias;
+  uint flags; // bit 0: has_bias, bit 1: add_to_c (c += alpha * acc)
+  float alpha;
 } pc;
 
 float lo_bf16(uint w) { return uintBitsToFloat((w & 0xFFFFu) << 16u); }
@@ -146,8 +147,10 @@ void main() {
 
   uint g_col0 = tile_col + lx * 4u;
   uint n_half = pc.n >> 1u;
+  bool has_bias = (pc.flags & 1u) != 0u;
+  bool add_to_c = (pc.flags & 2u) != 0u;
   float b_bias[4];
-  if (pc.has_bias != 0u) {
+  if (has_bias) {
     for (uint dc = 0u; dc < 4u; ++dc) {
       b_bias[dc] = (g_col0 + dc < pc.n) ? read_bf16_bias(g_col0 + dc) : 0.0;
     }
@@ -160,12 +163,26 @@ void main() {
     if (gr >= pc.m) continue;
     uint row_out = gr * n_half;
     if (g_col0 + 1u < pc.n) {
-      uint w0 = f32_to_bf16_bits(acc[dr][0] + b_bias[0]) | (f32_to_bf16_bits(acc[dr][1] + b_bias[1]) << 16u);
-      c_words[row_out + (g_col0 >> 1u)] = w0;
+      uint out_idx = row_out + (g_col0 >> 1u);
+      float v0 = acc[dr][0] + b_bias[0];
+      float v1 = acc[dr][1] + b_bias[1];
+      if (add_to_c) {
+        uint cw = c_words[out_idx];
+        v0 = fma(v0, pc.alpha, lo_bf16(cw));
+        v1 = fma(v1, pc.alpha, hi_bf16(cw));
+      }
+      c_words[out_idx] = f32_to_bf16_bits(v0) | (f32_to_bf16_bits(v1) << 16u);
     }
     if (g_col0 + 3u < pc.n) {
-      uint w1 = f32_to_bf16_bits(acc[dr][2] + b_bias[2]) | (f32_to_bf16_bits(acc[dr][3] + b_bias[3]) << 16u);
-      c_words[row_out + (g_col0 >> 1u) + 1u] = w1;
+      uint out_idx = row_out + (g_col0 >> 1u) + 1u;
+      float v2 = acc[dr][2] + b_bias[2];
+      float v3 = acc[dr][3] + b_bias[3];
+      if (add_to_c) {
+        uint cw = c_words[out_idx];
+        v2 = fma(v2, pc.alpha, lo_bf16(cw));
+        v3 = fma(v3, pc.alpha, hi_bf16(cw));
+      }
+      c_words[out_idx] = f32_to_bf16_bits(v2) | (f32_to_bf16_bits(v3) << 16u);
     }
   }
 }

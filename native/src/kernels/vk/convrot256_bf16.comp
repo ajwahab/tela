@@ -1,4 +1,6 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -64,6 +66,32 @@ void main() {
     h4(sm[lg][b0], sm[lg][b0 + 32u], sm[lg][b0 + 16u], sm[lg][b0 + 48u]);
   }
   barrier();
+
+  if (gl_SubgroupSize >= 4u) {
+    // Stages 3 & 4 fused in registers via 4-lane subgroupShuffleXor transpose (cuts 2 barriers + 60% LDS traffic).
+    float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+    if (valid) {
+      uint b0 = (lane >> 2u) * 16u + (lane & 3u);
+      v0 = sm[lg][b0];
+      v1 = sm[lg][b0 + 4u];
+      v2 = sm[lg][b0 + 8u];
+      v3 = sm[lg][b0 + 12u];
+      h4(v0, v1, v2, v3);
+    }
+    uint sub = gl_SubgroupInvocationID & 3u;
+    float t0 = subgroupShuffleXor(((sub & 2u) == 0u) ? v2 : v0, 2u);
+    float t1 = subgroupShuffleXor(((sub & 2u) == 0u) ? v3 : v1, 2u);
+    if ((sub & 2u) == 0u) { v2 = t0; v3 = t1; } else { v0 = t0; v1 = t1; }
+    float u0 = subgroupShuffleXor(((sub & 1u) == 0u) ? v1 : v0, 1u);
+    float u1 = subgroupShuffleXor(((sub & 1u) == 0u) ? v3 : v2, 1u);
+    if ((sub & 1u) == 0u) { v1 = u0; v3 = u1; } else { v0 = u0; v2 = u1; }
+    if (valid) {
+      h4(v0, v1, v2, v3);
+      out_u32[base_u32 + lane * 2u] = f32_to_bf16(v0 * 0.0625) | (f32_to_bf16(v1 * 0.0625) << 16u);
+      out_u32[base_u32 + lane * 2u + 1u] = f32_to_bf16(v2 * 0.0625) | (f32_to_bf16(v3 * 0.0625) << 16u);
+    }
+    return;
+  }
 
   if (valid) {
     uint b0 = (lane >> 2u) * 16u + (lane & 3u);

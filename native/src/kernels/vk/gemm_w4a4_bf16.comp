@@ -2,7 +2,7 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer BufXRot { float x_rot[]; };
+layout(set = 0, binding = 0, std430) readonly buffer BufXRot { uint x_rot_u32[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufQ { uint q_words[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufScale { uint s_words[]; };
 layout(set = 0, binding = 3, std430) readonly buffer BufLoraT { uint lt_words[]; };
@@ -16,8 +16,17 @@ layout(push_constant) uniform Push {
   uint k;
   uint group_size;
   uint rank;
-  uint has_bias;
+  uint flags; // bit 0: has_bias, bit 1: x_is_bf16
 } pc;
+
+float read_x_rot(uint idx, bool is_bf16) {
+  if (is_bf16) {
+    uint w = x_rot_u32[idx >> 1u];
+    uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+    return uintBitsToFloat(h << 16u);
+  }
+  return uintBitsToFloat(x_rot_u32[idx]);
+}
 
 float read_bf16_lt(uint idx) {
   uint w = lt_words[idx >> 1u];
@@ -64,7 +73,9 @@ void main() {
   uint tile_row = gl_WorkGroupID.y * 64u;
   uint tile_col = gl_WorkGroupID.x * 64u;
   uint k_words = pc.k >> 3u;
-  uint groups_per_row = pc.k / pc.group_size;
+  uint g_shift = uint(findLSB(pc.group_size));
+  uint groups_per_row = pc.k >> g_shift;
+  bool x_is_bf16 = (pc.flags & 2u) != 0u;
 
   float acc[4][4];
   for (uint mr = 0u; mr < 4u; ++mr) {
@@ -77,7 +88,7 @@ void main() {
       uint c = idx & 31u;
       uint gr = tile_row + r;
       uint kk = kt + c;
-      tile_a[r * SA + c] = (gr < pc.m && kk < pc.k) ? x_rot[gr * pc.k + kk] : 0.0;
+      tile_a[r * SA + c] = (gr < pc.m && kk < pc.k) ? read_x_rot(gr * pc.k + kk, x_is_bf16) : 0.0;
     }
 
     for (uint idx = tid; idx < 64u * 4u; idx += 256u) {
@@ -88,7 +99,7 @@ void main() {
       uint k0 = kt + cw * 8u;
       uint base_sm = r * SB + cw * 8u;
       if (gc < pc.n && wi < k_words) {
-        uint g = k0 / pc.group_size;
+        uint g = k0 >> g_shift;
         float sc = read_f16_scale(gc * groups_per_row + g);
         int qw = int(q_words[gc * k_words + wi]);
         for (uint j = 0u; j < 8u; ++j) {
@@ -161,10 +172,11 @@ void main() {
   uint n_half = pc.n >> 1u;
   uint gr0 = tile_row + ly * 4u;
   uint gc0 = tile_col + lx * 4u;
-  float bi0 = (pc.has_bias != 0u && gc0 + 0u < pc.n) ? read_bf16_b(gc0 + 0u) : 0.0;
-  float bi1 = (pc.has_bias != 0u && gc0 + 1u < pc.n) ? read_bf16_b(gc0 + 1u) : 0.0;
-  float bi2 = (pc.has_bias != 0u && gc0 + 2u < pc.n) ? read_bf16_b(gc0 + 2u) : 0.0;
-  float bi3 = (pc.has_bias != 0u && gc0 + 3u < pc.n) ? read_bf16_b(gc0 + 3u) : 0.0;
+  bool has_bias = (pc.flags & 1u) != 0u;
+  float bi0 = (has_bias && gc0 + 0u < pc.n) ? read_bf16_b(gc0 + 0u) : 0.0;
+  float bi1 = (has_bias && gc0 + 1u < pc.n) ? read_bf16_b(gc0 + 1u) : 0.0;
+  float bi2 = (has_bias && gc0 + 2u < pc.n) ? read_bf16_b(gc0 + 2u) : 0.0;
+  float bi3 = (has_bias && gc0 + 3u < pc.n) ? read_bf16_b(gc0 + 3u) : 0.0;
 
   for (uint mr = 0u; mr < 4u; ++mr) {
     uint gr = gr0 + mr;
