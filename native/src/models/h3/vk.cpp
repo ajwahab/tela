@@ -60,6 +60,10 @@ vk_nn::WeightFormat detect_linear_format(const Safetensors& st, const std::strin
   const std::string wk = stem + ".weight";
   if (!st.has(wk)) return vk_nn::WeightFormat::bf16;
   const Dtype dt = st.at(wk).dtype;
+  if (dt == Dtype::i8 && st.has(stem + ".weight_s_rel") && st.has(stem + ".weight_s_channel") &&
+      st.has(stem + ".weight_codebook")) {
+    return vk_nn::WeightFormat::w4a8;
+  }
   if (dt == Dtype::i8 && st.has(stem + ".weight_scale")) return vk_nn::WeightFormat::int8;
   if (dt == Dtype::u8 && st.has(stem + ".weight_scale")) {
     if (st.has(stem + ".weight_global_scale") || st.at(stem + ".weight_scale").dtype == Dtype::u8) {
@@ -76,6 +80,17 @@ vk_nn::Linear load_block_linear(vk::Context& ctx, const Safetensors& st, const s
   const std::string wk = stem + ".weight";
   const std::string bk = stem + ".bias";
   const vk_nn::WeightFormat fmt = detect_linear_format(st, stem);
+  if (fmt == vk_nn::WeightFormat::w4a8) {
+    out_convrot = is_convrot_linear(st, stem);
+    const auto& wv = st.at(wk);
+    const auto& srv = st.at(stem + ".weight_s_rel");
+    int gsz = 16;
+    if (wv.shape.size() == 2 && srv.shape.size() == 2 && srv.shape[1] > 0) {
+      gsz = std::max(1, static_cast<int>(wv.shape[1] * 2) / static_cast<int>(srv.shape[1]));
+    }
+    return vk_nn::Linear::load_w4a8(ctx, st, wk, stem + ".weight_s_rel", stem + ".weight_s_channel",
+                                    stem + ".weight_codebook", gsz, bk, lora);
+  }
   if (fmt == vk_nn::WeightFormat::int8) {
     out_convrot = is_convrot_linear(st, stem);
     return vk_nn::Linear::load_int8(ctx, st, wk, stem + ".weight_scale", bk, lora);
@@ -284,7 +299,27 @@ void append_audio_rope_tokens(std::vector<float>& cs, int rot_pairs, std::span<c
 
 void record_linear_opt_convrot(vk::Batch& b, vk_ops::Kernels& ops, vk::Arena& arena, const vk_nn::Linear& lin,
                                bool convrot, vk::BufferBinding x, vk::BufferBinding y, int rows) {
+  if (lin.format == vk_nn::WeightFormat::w4a8) {
+    const vk::BufferBinding bias_b = vk_ops::whole(lin.bias);
+    const bool do_rot = convrot && (lin.in_features % 256) == 0;
+    ops.record_gemm_w4a8(b, x, vk_ops::whole(lin.weight), vk_ops::whole(lin.scale_rel), vk_ops::whole(lin.scale),
+                         vk_ops::whole(lin.codebook), lin.has_bias() ? &bias_b : nullptr, y, rows, lin.out_features,
+                         lin.in_features, lin.group_size, do_rot);
+    if (!lin.lora_branches.empty()) {
+      vk_lora::record_branches(b, ops, arena, lin.lora_branches, x, y, rows);
+    }
+    return;
+  }
   if (convrot && (lin.in_features % 256) == 0) {
+    if (lin.format == vk_nn::WeightFormat::int8) {
+      const vk::BufferBinding bias_b = vk_ops::whole(lin.bias);
+      ops.record_gemm_int8_convrot(b, x, vk_ops::whole(lin.weight), vk_ops::whole(lin.scale),
+                                   lin.has_bias() ? &bias_b : nullptr, y, rows, lin.out_features, lin.in_features);
+      if (!lin.lora_branches.empty()) {
+        vk_lora::record_branches(b, ops, arena, lin.lora_branches, x, y, rows);
+      }
+      return;
+    }
     auto sc = arena.scope();
     const vk::BufferBinding x_rot = arena.alloc(std::size_t(rows) * std::size_t(lin.in_features) * 2u);
     ops.record_convrot256_bf16(b, x, x_rot, rows, lin.in_features);
@@ -972,24 +1007,38 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
         const auto& vr = opts.video_refs[ri];
         const int r_tok = vr.frames * (vr.h_lat / 2) * (vr.w_lat / 2);
         const std::size_t r_bytes = std::size_t(r_tok) * cfg_.video_in * 2u;
-        auto rsc = arena.scope();
-        const vk::BufferBinding r_tmp = arena.alloc(r_bytes);
-        ops.record_patchify(b, vk_ops::whole(ref_bufs[ri]), r_tmp, vr.frames, lat_c, vr.h_lat, vr.w_lat, 2, true);
-        b.barrier();
-        b.copy_buffer(r_tmp, {patch_tok.buffer, patch_tok.offset + ref_tok_off * cfg_.video_in * 2u, r_bytes}, r_bytes);
-        b.barrier();
+        const std::size_t dst_off = patch_tok.offset + ref_tok_off * cfg_.video_in * 2u;
+        if ((dst_off % al) == 0u) {
+          ops.record_patchify(b, vk_ops::whole(ref_bufs[ri]), {patch_tok.buffer, dst_off, r_bytes}, vr.frames, lat_c,
+                              vr.h_lat, vr.w_lat, 2, true);
+        } else {
+          auto rsc = arena.scope();
+          const vk::BufferBinding r_tmp = arena.alloc(r_bytes);
+          ops.record_patchify(b, vk_ops::whole(ref_bufs[ri]), r_tmp, vr.frames, lat_c, vr.h_lat, vr.w_lat, 2, true);
+          b.barrier();
+          b.copy_buffer(r_tmp, {patch_tok.buffer, dst_off, r_bytes}, r_bytes);
+        }
         ref_tok_off += std::size_t(r_tok);
       }
-      const vk::BufferBinding vid_tmp = arena.alloc(std::size_t(l_video_all) * d * 2u);
-      video_patch_proj_.record(b, ops, patch_tok, vid_tmp, l_video_all, &arena);
       b.barrier();
-      b.copy_buffer(vid_tmp, h_vid_all_off, std::size_t(l_video_all) * d * 2u);
-      if (l_audio_all > 0) {
-        const vk::BufferBinding aud_tmp = arena.alloc(std::size_t(l_audio_all) * d * 2u);
-        const vk::BufferBinding aud_in_b{&ws.d_aud_rows, 0u, std::size_t(l_audio_all) * cfg_.audio_in * 2u};
-        audio_patch_proj_.record(b, ops, aud_in_b, aud_tmp, l_audio_all, &arena);
+      if ((h_vid_all_off.offset % al) == 0u) {
+        video_patch_proj_.record(b, ops, patch_tok, h_vid_all_off, l_video_all, &arena);
+      } else {
+        const vk::BufferBinding vid_tmp = arena.alloc(std::size_t(l_video_all) * d * 2u);
+        video_patch_proj_.record(b, ops, patch_tok, vid_tmp, l_video_all, &arena);
         b.barrier();
-        b.copy_buffer(aud_tmp, h_aud_all_off, std::size_t(l_audio_all) * d * 2u);
+        b.copy_buffer(vid_tmp, h_vid_all_off, std::size_t(l_video_all) * d * 2u);
+      }
+      if (l_audio_all > 0) {
+        const vk::BufferBinding aud_in_b{&ws.d_aud_rows, 0u, std::size_t(l_audio_all) * cfg_.audio_in * 2u};
+        if ((h_aud_all_off.offset % al) == 0u) {
+          audio_patch_proj_.record(b, ops, aud_in_b, h_aud_all_off, l_audio_all, &arena);
+        } else {
+          const vk::BufferBinding aud_tmp = arena.alloc(std::size_t(l_audio_all) * d * 2u);
+          audio_patch_proj_.record(b, ops, aud_in_b, aud_tmp, l_audio_all, &arena);
+          b.barrier();
+          b.copy_buffer(aud_tmp, h_aud_all_off, std::size_t(l_audio_all) * d * 2u);
+        }
       }
       if (l_text > 0) {
         if (text_hit) {
@@ -1078,7 +1127,7 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
       ws.cached_dial_bias.assign(opts.dial_cond_bias.begin(), opts.dial_cond_bias.end());
       ws.cached_dial_shift.assign(opts.dial_shift.begin(), opts.dial_shift.end());
     }
-    b.submit();
+    b.submit_async();
   }
 
   struct ModRun {
@@ -1180,6 +1229,41 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
       }
     };
 
+    auto record_mod_res_norm = [&](vk::Batch& b, const vk::BufferBinding& nw, int shift_slot, int scale_slot,
+                                   int gate_slot) {
+      for (const ModRun& run : text_runs) {
+        ops.record_rmsnorm_bf16_slice(
+            b, h, &nw, &mod_b, &mod_b, &po, &mod_b, u,
+            {run.count, d, cfg_.rms_eps, run.begin, run.begin, mod_off(row_v, run.mod, shift_slot),
+             mod_off(row_v, run.mod, scale_slot), mod_off(row_v, run.mod, gate_slot), true, true, false, false});
+      }
+      if (l_img > 0) {
+        ops.record_rmsnorm_bf16_slice(
+            b, h, &nw, &mod_b, &mod_b, &po, &mod_b, u,
+            {l_img, d, cfg_.rms_eps, l_text, l_text, mod_off(row_v, 0, shift_slot), mod_off(row_v, 0, scale_slot),
+             mod_off(row_v, 0, gate_slot), true, true, false, false});
+      }
+      if (l_vref > 0) {
+        ops.record_rmsnorm_bf16_slice(
+            b, h, &nw, &mod_b, &mod_b, &po, &mod_b, u,
+            {l_vref, d, cfg_.rms_eps, l_text + l_img, l_text + l_img, mod_off(row_vref, 0, shift_slot),
+             mod_off(row_vref, 0, scale_slot), mod_off(row_vref, 0, gate_slot), true, true, false, false});
+      }
+      if (l_audio > 0) {
+        ops.record_rmsnorm_bf16_slice(
+            b, h, &nw, &mod_b, &mod_b, &po, &mod_b, u,
+            {l_audio, d, cfg_.rms_eps, l_text + l_video_all, l_text + l_video_all, mod_off(row_a, 2, shift_slot),
+             mod_off(row_a, 2, scale_slot), mod_off(row_a, 2, gate_slot), true, true, false, false});
+      }
+      if (l_aref > 0) {
+        ops.record_rmsnorm_bf16_slice(
+            b, h, &nw, &mod_b, &mod_b, &po, &mod_b, u,
+            {l_aref, d, cfg_.rms_eps, l_text + l_video_all + l_audio, l_text + l_video_all + l_audio,
+             mod_off(row_aref, 2, shift_slot), mod_off(row_aref, 2, scale_slot), mod_off(row_aref, 2, gate_slot), true,
+             true, false, false});
+      }
+    };
+
     const auto n1w = vk_ops::whole(blk.norm1_w);
     const auto qnw = vk_ops::whole(blk.q_norm_w);
     const auto knw = vk_ops::whole(blk.k_norm_w);
@@ -1211,8 +1295,6 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     b->barrier();
     if (blk.is_w4a4) blk.out_w4.record(*b, ops, arena, ao, po, l_total);
     else record_linear_opt_convrot(*b, ops, arena, blk.out_lin, blk.out_convrot, ao, po, l_total);
-    b->barrier();
-    record_mod_gate_add(*b, 2);
     if (split_subblocks) {
       b->submit();
       b.emplace(ctx);
@@ -1220,7 +1302,7 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
       b->barrier();
     }
 
-    record_mod_norm(*b, n2w, 3, 4);
+    record_mod_res_norm(*b, n2w, 3, 4, 2);
     b->barrier();
     if (blk.is_w4a4) blk.fc1_w4.record(*b, ops, arena, u, gu, l_total);
     else record_linear_opt_convrot(*b, ops, arena, blk.fc1_lin, blk.fc1_convrot, u, gu, l_total);
@@ -1231,7 +1313,8 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     else record_linear_opt_convrot(*b, ops, arena, blk.fc2_lin, blk.fc2_convrot, mid, po, l_total);
     b->barrier();
     record_mod_gate_add(*b, 5);
-    b->submit();
+    if (l_total > 1024) b->submit();
+    else b->submit_async();
     if (opts.on_block) {
       const int done = static_cast<int>(bi) + 1;
       const int total = static_cast<int>(blocks_.size());

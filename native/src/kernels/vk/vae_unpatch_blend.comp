@@ -110,7 +110,8 @@ void main() {
     return;
   }
 
-  // Mode 1: optional temporal blend with prev_ov on first ext_frames, then ImageNet/0.5 denorm -> RGBA8.
+  // Mode 1 (pre-normalized) or Mode 3 (fused divide-by-wsum + temporal blend + ImageNet/0.5 denorm -> RGBA8).
+  bool norm_inline = (pc.mode == 3u);
   uint emit_frames = pc.part0;
   uint ext = pc.part1;
   uint src_f0 = pc.f0_base;
@@ -129,9 +130,14 @@ void main() {
     uint p = idx - f * frame_hw;
     uint cf = src_f0 + f;
     uint c_off = cf * frame_elems;
-    float r = canvas[c_off + 0u * frame_hw + p];
-    float g = canvas[c_off + 1u * frame_hw + p];
-    float b = canvas[c_off + 2u * frame_hw + p];
+    float inv_w = 1.0;
+    if (norm_inline) {
+      float ws = wsum[p];
+      inv_w = (ws > 0.0) ? (1.0 / ws) : 1.0;
+    }
+    float r = canvas[c_off + 0u * frame_hw + p] * inv_w;
+    float g = canvas[c_off + 1u * frame_hw + p] * inv_w;
+    float b = canvas[c_off + 2u * frame_hw + p] * inv_w;
     if (f < ext) {
       float wb = float(f) / float(ext);
       float wa = 1.0 - wb;

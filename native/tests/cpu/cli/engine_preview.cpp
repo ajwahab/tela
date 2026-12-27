@@ -677,6 +677,7 @@ void test_preview_hud_branches() {
     ev.denoised = z24.data();
     ev.is_device = 0;
     ev.latent_channels = 24;
+    ev.packed_rows = 4096;
     ev.stage_ms = 400.0;
     ev.dit_ms = 1200.0;
     ev.step_tflops = 160.0;
@@ -687,9 +688,17 @@ void test_preview_hud_branches() {
     hud.finish();
 
     require(!has_rgb, "Branch 2 24-ch path does not set decoded_rgb");
-    require(snap.step == 2 && snap.steps == 6 && std::fabs(snap.last_step_ms - 400.0) < 1e-6 &&
+    require(snap.step == 2 && snap.steps == 6 && snap.packed_rows == 4096 &&
+                std::fabs(snap.last_step_ms - 400.0) < 1e-6 &&
                 std::fabs(snap.step_tflops - 160.0) < 1e-6 && std::fabs(snap.dit_ms - 1200.0) < 1e-6,
             "Branch 2 host 24-ch latent updates snapshot cleanly");
+
+    cli::HudSnapshot low_tops = snap;
+    low_tops.step_tflops = 2.5;
+    low_tops.last_step_ms = 1000.0;
+    const std::string low_line4 = strip_ansi(cli::format_hud_lines(low_tops)[3]);
+    require(low_line4.find("2.5 TOPS") != std::string::npos,
+            "sub-10 TOPS formats with 1 decimal place, got: " + low_line4);
   }
 
   {

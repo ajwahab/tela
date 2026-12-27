@@ -84,6 +84,76 @@ void main() {
     return;
   }
 
+  // Register-only fast path for interleaved RoPE with head_dim <= 128 (zero s_q/s_k LDS traffic, 0-1 barrier).
+  if (hw <= 64u && (!do_rope || rope_interleaved)) {
+    float q0 = 0.0, q1 = 0.0, k0 = 0.0, k1 = 0.0;
+    if (tid < hw) {
+      uint qw = qkv_words[q_src_base + tid];
+      q0 = lo_bf16(qw);
+      q1 = hi_bf16(qw);
+      if (has_kv) {
+        uint kw = qkv_words[k_src_base + tid];
+        k0 = lo_bf16(kw);
+        k1 = hi_bf16(kw);
+      }
+    }
+    if (do_q_norm || do_k_norm) {
+      float sgq = subgroupAdd(fma(q0, q0, q1 * q1));
+      float sgk = subgroupAdd(fma(k0, k0, k1 * k1));
+      if (subgroupElect()) {
+        s_sg_q[gl_SubgroupID] = sgq;
+        s_sg_k[gl_SubgroupID] = sgk;
+      }
+      barrier();
+      float tot_q = 0.0, tot_k = 0.0;
+      for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tot_q += s_sg_q[s];
+        tot_k += s_sg_k[s];
+      }
+      if (tid < hw) {
+        if (do_q_norm) {
+          float inv_q = inversesqrt(tot_q / float(pc.head_dim) + pc.eps);
+          float w0 = 1.0, w1 = 1.0;
+          if (has_qw) {
+            uint ww = qn_words[tid];
+            w0 = lo_bf16(ww);
+            w1 = hi_bf16(ww);
+          }
+          q0 *= inv_q * w0;
+          q1 *= inv_q * w1;
+        }
+        if (do_k_norm) {
+          float inv_k = inversesqrt(tot_k / float(pc.head_dim) + pc.eps);
+          float w0 = 1.0, w1 = 1.0;
+          if (has_kw) {
+            uint ww = kn_words[tid];
+            w0 = lo_bf16(ww);
+            w1 = hi_bf16(ww);
+          }
+          k0 *= inv_k * w0;
+          k1 *= inv_k * w1;
+        }
+      }
+    }
+    if (tid < hw) {
+      if (do_rope && tid < pc.rot_pairs) {
+        uint tok = (pc.tile_rows > 0u) ? (row % pc.tile_rows) : (pc.rope_row_offset + row);
+        vec2 cs = rope_cs[tok * pc.rot_pairs + tid];
+        float qa = q0, qb = q1;
+        q0 = fma(qa, cs.x, -qb * cs.y);
+        q1 = fma(qa, cs.y, qb * cs.x);
+        if (has_kv) {
+          float ka = k0, kb = k1;
+          k0 = fma(ka, cs.x, -kb * cs.y);
+          k1 = fma(ka, cs.y, kb * cs.x);
+        }
+      }
+      q_words[q_dst_base + tid] = f32_to_bf16_bits(q0) | (f32_to_bf16_bits(q1) << 16u);
+      if (has_kv) k_words[kv_dst_base + tid] = f32_to_bf16_bits(k0) | (f32_to_bf16_bits(k1) << 16u);
+    }
+    return;
+  }
+
   float sq_q = 0.0;
   float sq_k = 0.0;
   for (uint p = tid; p < hw; p += 64u) {

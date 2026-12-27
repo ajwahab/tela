@@ -4,7 +4,7 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer BufX { uint x_words[]; };
+layout(set = 0, binding = 0, std430) buffer BufX { uint x_words[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufW { uint w_words[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufShift { uint shift_words[]; };
 layout(set = 0, binding = 3, std430) readonly buffer BufScale { uint scale_words[]; };
@@ -16,7 +16,7 @@ layout(push_constant) uniform Push {
   uint rows;
   uint cols;
   float eps;
-  uint flags; // bit 0: weight, bit 1: shift, bit 2: residual, bit 3: scale, bit 4: mod_bf16
+  uint flags; // 0:weight 1:shift 2:residual 3:scale 4:mod_bf16 5:write_back_x 6:res_unit_gate 7:res_tanh_gate
   uint in_row_offset;
   uint out_row_offset;
   uint shift_off_elems;
@@ -51,6 +51,9 @@ void main() {
   bool has_res = (pc.flags & 4u) != 0u;
   bool has_scale = (pc.flags & 8u) != 0u;
   bool mod_bf16 = (pc.flags & 16u) != 0u;
+  bool write_back_x = (pc.flags & 32u) != 0u;
+  bool res_unit_gate = (pc.flags & 64u) != 0u;
+  bool res_tanh_gate = (pc.flags & 128u) != 0u;
 
   float sum_sq = 0.0;
   float rx0[8];
@@ -65,18 +68,33 @@ void main() {
       float x1 = hi_bf16(xw);
       if (has_res) {
         uint rw = res_words[in_base + p];
-        float g0, g1;
-        if (mod_bf16) {
-          uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
-          g0 = lo_bf16(gw);
-          g1 = hi_bf16(gw);
+        if (res_unit_gate) {
+          x0 += lo_bf16(rw);
+          x1 += hi_bf16(rw);
         } else {
-          uint c0 = pc.gate_off_elems + p * 2u;
-          g0 = uintBitsToFloat(gate_words[c0]);
-          g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+          float g0, g1;
+          if (mod_bf16) {
+            uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
+            g0 = lo_bf16(gw);
+            g1 = hi_bf16(gw);
+          } else {
+            uint c0 = pc.gate_off_elems + p * 2u;
+            g0 = uintBitsToFloat(gate_words[c0]);
+            g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+          }
+          if (res_tanh_gate) {
+            g0 = tanh(g0);
+            g1 = tanh(g1);
+          }
+          x0 = fma(lo_bf16(rw), g0, x0);
+          x1 = fma(hi_bf16(rw), g1, x1);
         }
-        x0 = fma(lo_bf16(rw), g0, x0);
-        x1 = fma(hi_bf16(rw), g1, x1);
+        if (write_back_x) {
+          uint nw = f32_to_bf16_bits(x0) | (f32_to_bf16_bits(x1) << 16u);
+          x_words[in_base + p] = nw;
+          x0 = lo_bf16(nw);
+          x1 = hi_bf16(nw);
+        }
       }
       rx0[slot] = x0;
       rx1[slot] = x1;
@@ -90,18 +108,33 @@ void main() {
       float x1 = hi_bf16(xw);
       if (has_res) {
         uint rw = res_words[in_base + p];
-        float g0, g1;
-        if (mod_bf16) {
-          uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
-          g0 = lo_bf16(gw);
-          g1 = hi_bf16(gw);
+        if (res_unit_gate) {
+          x0 += lo_bf16(rw);
+          x1 += hi_bf16(rw);
         } else {
-          uint c0 = pc.gate_off_elems + p * 2u;
-          g0 = uintBitsToFloat(gate_words[c0]);
-          g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+          float g0, g1;
+          if (mod_bf16) {
+            uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
+            g0 = lo_bf16(gw);
+            g1 = hi_bf16(gw);
+          } else {
+            uint c0 = pc.gate_off_elems + p * 2u;
+            g0 = uintBitsToFloat(gate_words[c0]);
+            g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+          }
+          if (res_tanh_gate) {
+            g0 = tanh(g0);
+            g1 = tanh(g1);
+          }
+          x0 = fma(lo_bf16(rw), g0, x0);
+          x1 = fma(hi_bf16(rw), g1, x1);
         }
-        x0 = fma(lo_bf16(rw), g0, x0);
-        x1 = fma(hi_bf16(rw), g1, x1);
+        if (write_back_x) {
+          uint nw = f32_to_bf16_bits(x0) | (f32_to_bf16_bits(x1) << 16u);
+          x_words[in_base + p] = nw;
+          x0 = lo_bf16(nw);
+          x1 = hi_bf16(nw);
+        }
       }
       sum_sq = fma(x0, x0, fma(x1, x1, sum_sq));
     }
@@ -126,20 +159,29 @@ void main() {
       uint xw = x_words[in_base + p];
       x0 = lo_bf16(xw);
       x1 = hi_bf16(xw);
-      if (has_res) {
+      if (has_res && !write_back_x) {
         uint rw = res_words[in_base + p];
-        float g0, g1;
-        if (mod_bf16) {
-          uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
-          g0 = lo_bf16(gw);
-          g1 = hi_bf16(gw);
+        if (res_unit_gate) {
+          x0 += lo_bf16(rw);
+          x1 += hi_bf16(rw);
         } else {
-          uint c0 = pc.gate_off_elems + p * 2u;
-          g0 = uintBitsToFloat(gate_words[c0]);
-          g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+          float g0, g1;
+          if (mod_bf16) {
+            uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
+            g0 = lo_bf16(gw);
+            g1 = hi_bf16(gw);
+          } else {
+            uint c0 = pc.gate_off_elems + p * 2u;
+            g0 = uintBitsToFloat(gate_words[c0]);
+            g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+          }
+          if (res_tanh_gate) {
+            g0 = tanh(g0);
+            g1 = tanh(g1);
+          }
+          x0 = fma(lo_bf16(rw), g0, x0);
+          x1 = fma(hi_bf16(rw), g1, x1);
         }
-        x0 = fma(lo_bf16(rw), g0, x0);
-        x1 = fma(hi_bf16(rw), g1, x1);
       }
     }
     float y0 = x0 * inv_rms;

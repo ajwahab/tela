@@ -165,7 +165,7 @@ LinearW4A4 LinearW4A4::load(vk::Context& ctx, const Safetensors& st, std::string
 }
 
 std::size_t LinearW4A4::scratch_bytes(int rows, std::size_t align_bytes) const noexcept {
-  const std::size_t xrot = round_up(std::size_t(rows) * std::size_t(in_features) * sizeof(float), align_bytes);
+  const std::size_t xrot = round_up(std::size_t(rows) * std::size_t(in_features) * sizeof(BF16), align_bytes);
   const std::size_t lt = rank > 0 ? round_up(std::size_t(rows) * std::size_t(rank) * sizeof(BF16), align_bytes) : 0u;
   return xrot + lt + vk_lora::branches_scratch_bytes(lora_branches, rows, align_bytes);
 }
@@ -174,9 +174,10 @@ void LinearW4A4::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena
                         vk::BufferBinding y, int rows) const {
   if (!valid() || rows <= 0) return;
   auto scope = arena.scope();
-  const vk::BufferBinding x_rot = arena.alloc(std::size_t(rows) * std::size_t(in_features) * sizeof(float));
+  const vk::BufferBinding x_rot = arena.alloc(std::size_t(rows) * std::size_t(in_features) * sizeof(BF16));
   const vk::BufferBinding sm = vk_ops::whole(smooth_scale);
-  ops.record_hadamard_smooth_bf16(batch, x, smooth_scale.valid() ? &sm : nullptr, x_rot, rows, in_features, group_size);
+  ops.record_hadamard_smooth_bf16(batch, x, smooth_scale.valid() ? &sm : nullptr, x_rot, rows, in_features, group_size,
+                                  true);
   vk::BufferBinding lt{};
   if (rank > 0) {
     lt = arena.alloc(std::size_t(rows) * std::size_t(rank) * sizeof(BF16));
@@ -187,7 +188,7 @@ void LinearW4A4::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena
   const vk::BufferBinding b = vk_ops::whole(bias);
   ops.record_gemm_w4a4_bf16(batch, x_rot, vk_ops::whole(q_weight), vk_ops::whole(w_scale),
                             rank > 0 ? &lt : nullptr, rank > 0 ? &lu : nullptr, bias.valid() ? &b : nullptr, y, rows,
-                            out_features, in_features, group_size, rank);
+                            out_features, in_features, group_size, rank, true);
   vk_lora::record_branches(batch, ops, arena, lora_branches, x, y, rows);
 }
 
@@ -280,6 +281,42 @@ Linear Linear::load_nvfp4(vk::Context& ctx, const Safetensors& st, std::string_v
   return lin;
 }
 
+Linear Linear::load_w4a8(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
+                         std::string_view s_rel_key, std::string_view s_channel_key, std::string_view codebook_key,
+                         int group_size, std::string_view bias_key, const vk_lora::Stack* lora) {
+  const TensorView& wv = st.at(weight_key);
+  const TensorView& srv = st.at(s_rel_key);
+  if (wv.shape.size() != 2 || srv.shape.size() != 2 || srv.shape[1] <= 0) {
+    throw std::runtime_error(std::string(weight_key) + ": expected 2D W4A8 weight and s_rel tensors");
+  }
+  const int out_f = static_cast<int>(wv.shape[0]);
+  const int in_f = static_cast<int>(wv.shape[1]) * 2;
+  const int gsz = group_size > 0 ? group_size : std::max(1, in_f / static_cast<int>(srv.shape[1]));
+  if (in_f != static_cast<int>(srv.shape[1]) * gsz) {
+    throw std::runtime_error(std::string(s_rel_key) + ": s_rel shape disagrees with weight and group_size");
+  }
+  Linear lin;
+  lin.format = WeightFormat::w4a8;
+  lin.out_features = out_f;
+  lin.in_features = in_f;
+  lin.group_size = gsz;
+  lin.weight = upload_raw_tensor(ctx, st, weight_key);
+  const std::size_t sr_pad = (srv.bytes + 3u) & ~std::size_t(3u);
+  if (sr_pad == srv.bytes) {
+    lin.scale_rel = upload_raw_tensor(ctx, st, s_rel_key);
+  } else {
+    std::vector<std::byte> padded(sr_pad, std::byte{0});
+    if (srv.bytes > 0) std::memcpy(padded.data(), srv.data, srv.bytes);
+    lin.scale_rel = vk::Buffer(ctx, sr_pad, vk::MemoryUsage::device_local);
+    lin.scale_rel.upload(ctx, padded.data(), sr_pad);
+  }
+  lin.scale = upload_f32_tensor(ctx, st, s_channel_key);
+  lin.codebook = upload_f32_tensor(ctx, st, codebook_key);
+  maybe_load_bias(ctx, st, bias_key, lin.out_features, lin.bias);
+  lin.attach_lora(ctx, lora, weight_key, true);
+  return lin;
+}
+
 Linear Linear::load_auto(vk::Context& ctx, const Safetensors& st, std::string_view prefix, WeightFormat fmt,
                          int group_size, float global_scale, const vk_lora::Stack* lora) {
   const std::string wk = join_key(prefix, ".weight");
@@ -299,6 +336,9 @@ Linear Linear::load_auto(vk::Context& ctx, const Safetensors& st, std::string_vi
     }
     case WeightFormat::w4a4:
       throw std::invalid_argument("vk_nn::Linear::load_auto: use LinearW4A4::load for w4a4 weights");
+    case WeightFormat::w4a8:
+      return load_w4a8(ctx, st, wk, join_key(prefix, ".weight_s_rel"), join_key(prefix, ".weight_s_channel"),
+                       join_key(prefix, ".weight_codebook"), group_size, bk, lora);
   }
   throw std::invalid_argument("vk_nn::Linear::load_auto: unsupported format");
 }
@@ -325,6 +365,10 @@ void Linear::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::BufferBinding x,
       break;
     case WeightFormat::w4a4:
       throw std::invalid_argument("vk_nn::Linear::record: use LinearW4A4::record for w4a4 weights");
+    case WeightFormat::w4a8:
+      ops.record_gemm_w4a8(batch, x, vk_ops::whole(weight), vk_ops::whole(scale_rel), vk_ops::whole(scale),
+                           vk_ops::whole(codebook), bias_ptr, y, rows, out_features, in_features, group_size, false);
+      break;
   }
   if (!lora_branches.empty()) {
     if (!arena) throw std::invalid_argument("vk_nn::Linear::record: arena required for LoRA branches");
@@ -415,7 +459,7 @@ std::size_t TransformerBlock::scratch_bytes(int seq_len, std::size_t align_bytes
                                         gate_up_proj.lora_scratch_bytes(seq_len, align_bytes),
                                         down_proj.lora_scratch_bytes(seq_len, align_bytes)});
   const std::size_t attn_phase = h_bytes + q_bytes + kv_bytes + kv_bytes + q_bytes + lora_ws;
-  const std::size_t mlp_phase = h_bytes + gu_bytes + mid_bytes + lora_ws;
+  const std::size_t mlp_phase = h_bytes + h_bytes + gu_bytes + mid_bytes + lora_ws;
   return std::max(attn_phase, mlp_phase) + align_bytes;
 }
 
@@ -484,8 +528,10 @@ void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena&
     if (kv_cache) {
       const std::size_t dst_off = std::size_t(eff_pos) * kv_cache->row_bytes();
       const std::size_t total_kv_bytes = std::size_t(eff_pos + seq_len) * kv_cache->row_bytes();
-      batch.copy_buffer(k, {&kv_cache->k_buffer(layer_idx), dst_off, kv_bytes}, kv_bytes);
-      batch.copy_buffer(v, {&kv_cache->v_buffer(layer_idx), dst_off, kv_bytes}, kv_bytes);
+      batch.compute_to_transfer_barrier();
+      batch.copy_buffer_raw(k, {&kv_cache->k_buffer(layer_idx), dst_off, kv_bytes}, kv_bytes);
+      batch.copy_buffer_raw(v, {&kv_cache->v_buffer(layer_idx), dst_off, kv_bytes}, kv_bytes);
+      batch.transfer_to_compute_barrier();
       k_attn = {&kv_cache->k_buffer(layer_idx), 0, total_kv_bytes};
       v_attn = {&kv_cache->v_buffer(layer_idx), 0, total_kv_bytes};
       kv_len = eff_pos + seq_len;
@@ -507,20 +553,23 @@ void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena&
 
     o_proj.record(batch, ops, attn_out, norm_out, seq_len, &arena);
     batch.barrier();
-
-    ops.record_add_bf16(batch, hidden, norm_out, t * std::size_t(cfg.hidden));
-    batch.barrier();
   }
 
   {
     auto scope = arena.scope();
+    const vk::BufferBinding o_out = arena.alloc(h_bytes);
     const vk::BufferBinding norm_out = arena.alloc(h_bytes);
     const vk::BufferBinding gate_up = arena.alloc(gu_bytes);
     const vk::BufferBinding mid = arena.alloc(mid_bytes);
 
     const vk::BufferBinding n2w = vk_ops::whole(norm2_w);
-    ops.record_rmsnorm_bf16(batch, hidden, &n2w, nullptr, nullptr, nullptr, nullptr, norm_out, seq_len, cfg.hidden,
-                            cfg.rms_eps);
+    vk_ops::NormSliceParams np{};
+    np.rows = seq_len;
+    np.cols = cfg.hidden;
+    np.eps = cfg.rms_eps;
+    np.write_back_x = true;
+    np.res_unit_gate = true;
+    ops.record_rmsnorm_bf16_slice(batch, hidden, &n2w, nullptr, nullptr, &o_out, nullptr, norm_out, np);
     batch.barrier();
 
     gate_up_proj.record(batch, ops, norm_out, gate_up, seq_len, &arena);

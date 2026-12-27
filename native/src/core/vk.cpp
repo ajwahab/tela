@@ -1,12 +1,16 @@
 #include "core/vk.h"
 
 #include "core/os.h"
+#include "core/parse.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <mutex>
 #include <ranges>
 #include <stdexcept>
@@ -167,10 +171,19 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
   subgroup_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
   subgroup_props.pNext = &driver_props;
 
+  VkPhysicalDeviceVulkan13Properties props13{};
+  props13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+  props13.pNext = &subgroup_props;
+
   VkPhysicalDeviceProperties2 props2{};
   props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
   props2.pNext = &subgroup_props;
   vkGetPhysicalDeviceProperties2(phys, &props2);
+
+  if (props2.properties.apiVersion >= VK_API_VERSION_1_3) {
+    props2.pNext = &props13;
+    vkGetPhysicalDeviceProperties2(phys, &props2);
+  }
 
   const VkPhysicalDeviceProperties& p = props2.properties;
   info.name = p.deviceName;
@@ -183,6 +196,13 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
   info.device_type = static_cast<std::uint32_t>(p.deviceType);
   info.is_integrated = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
   info.subgroup_size = subgroup_props.subgroupSize;
+  if (p.apiVersion >= VK_API_VERSION_1_3) {
+    info.min_subgroup_size = props13.minSubgroupSize;
+    info.max_subgroup_size = props13.maxSubgroupSize;
+  } else {
+    info.min_subgroup_size = info.subgroup_size;
+    info.max_subgroup_size = info.subgroup_size;
+  }
   info.max_shared_mem_bytes = p.limits.maxComputeSharedMemorySize;
   info.max_workgroup_invocations = p.limits.maxComputeWorkGroupInvocations;
   info.max_push_constant_bytes = p.limits.maxPushConstantsSize;
@@ -224,6 +244,10 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
   }
   if (p.apiVersion >= VK_API_VERSION_1_3) {
     info.has_sync2 = (feat13.synchronization2 == VK_TRUE);
+    info.has_subgroup_size_control =
+        (feat13.subgroupSizeControl == VK_TRUE) &&
+        ((props13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
+    info.has_compute_full_subgroups = (feat13.computeFullSubgroups == VK_TRUE);
   }
 
   VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
@@ -234,6 +258,16 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
   vkGetPhysicalDeviceMemoryProperties2(phys, &mem2);
 
   const VkPhysicalDeviceMemoryProperties& mp = mem2.memoryProperties;
+  constexpr VkMemoryPropertyFlags k_hv_dl =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  for (std::uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+    if ((mp.memoryTypes[i].propertyFlags & k_hv_dl) == k_hv_dl) {
+      const std::uint32_t hi = mp.memoryTypes[i].heapIndex;
+      if (hi < mp.memoryHeapCount && mp.memoryHeaps[hi].size >= (std::size_t(512) << 20)) {
+        info.has_host_visible_device_local = true;
+      }
+    }
+  }
   for (std::uint32_t i = 0; i < mp.memoryHeapCount; ++i) {
     const std::size_t size = static_cast<std::size_t>(mp.memoryHeaps[i].size);
     if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
@@ -270,6 +304,12 @@ void probe_coop_mat_caps(VkInstance instance, VkPhysicalDevice phys, DeviceInfo&
         pr.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && pr.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
       info.has_coop_mat_fp16 = true;
     }
+#ifdef VK_COMPONENT_TYPE_BFLOAT16_KHR
+    if (pr.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR && pr.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+        pr.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && pr.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+      info.has_coop_mat_bf16 = true;
+    }
+#endif
     if (pr.AType == VK_COMPONENT_TYPE_SINT8_KHR && pr.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
         pr.CType == VK_COMPONENT_TYPE_SINT32_KHR && pr.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
         pr.saturatingAccumulation == VK_FALSE) {
@@ -410,6 +450,12 @@ Context::Context(int device_index, bool enable_validation) {
     const bool enable_cm = info_.has_coop_mat && (info_.has_coop_mat_fp16 || info_.has_coop_mat_int8) && enable_fp16 &&
                            !env_flag_enabled("TELA_VK_NO_COOP_MAT");
     if (enable_cm) dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    const bool enable_ssc = info_.api_version >= VK_API_VERSION_1_3 && info_.has_subgroup_size_control &&
+                            !env_flag_enabled("TELA_VK_NO_SUBGROUP_CONTROL");
+    const bool enable_full_sg = enable_ssc && info_.has_compute_full_subgroups;
+    const bool enable_sync2 = info_.api_version >= VK_API_VERSION_1_3 && info_.has_sync2;
+    const bool enable_ts = info_.api_version >= VK_API_VERSION_1_2 && info_.has_timeline_semaphore;
+    const bool enable_bda = info_.api_version >= VK_API_VERSION_1_2 && info_.has_bda;
 
     VkPhysicalDevice16BitStorageFeatures feat16{};
     feat16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
@@ -421,12 +467,22 @@ Context::Context(int device_index, bool enable_validation) {
     feat12.shaderFloat16 = enable_fp16 ? VK_TRUE : VK_FALSE;
     feat12.shaderInt8 = (info_.has_int8 && info_.has_storage_8bit) ? VK_TRUE : VK_FALSE;
     feat12.storageBuffer8BitAccess = info_.has_storage_8bit ? VK_TRUE : VK_FALSE;
+    feat12.timelineSemaphore = enable_ts ? VK_TRUE : VK_FALSE;
+    feat12.bufferDeviceAddress = enable_bda ? VK_TRUE : VK_FALSE;
     feat12.vulkanMemoryModel = enable_cm ? VK_TRUE : VK_FALSE;
     feat12.vulkanMemoryModelDeviceScope = enable_cm ? VK_TRUE : VK_FALSE;
 
+    VkPhysicalDeviceVulkan13Features feat13{};
+    feat13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    feat13.pNext = &feat12;
+    feat13.subgroupSizeControl = enable_ssc ? VK_TRUE : VK_FALSE;
+    feat13.computeFullSubgroups = enable_full_sg ? VK_TRUE : VK_FALSE;
+    feat13.synchronization2 = enable_sync2 ? VK_TRUE : VK_FALSE;
+
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR feat_cm{};
     feat_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
-    feat_cm.pNext = &feat12;
+    feat_cm.pNext = (info_.api_version >= VK_API_VERSION_1_3) ? static_cast<void*>(&feat13)
+                                                               : static_cast<void*>(&feat12);
     feat_cm.cooperativeMatrix = enable_cm ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo dci{};
@@ -436,11 +492,19 @@ Context::Context(int device_index, bool enable_validation) {
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
     if (enable_cm) dci.pNext = &feat_cm;
-    else if (enable_fp16) dci.pNext = &feat12;
+    else if (info_.api_version >= VK_API_VERSION_1_3) dci.pNext = &feat13;
+    else if (info_.api_version >= VK_API_VERSION_1_2) dci.pNext = &feat12;
 
     TELA_VK_CHECK(vkCreateDevice(physical_, &dci, nullptr, &device_));
     info_.fp16_enabled = enable_fp16;
     info_.coop_mat_enabled = enable_cm;
+    info_.subgroup_size_control_enabled = enable_ssc;
+    info_.timeline_semaphore_enabled = enable_ts;
+    info_.sync2_enabled = enable_sync2;
+    info_.bda_enabled = enable_bda;
+    if (enable_ssc && info_.min_subgroup_size <= 32u && info_.max_subgroup_size >= 32u && info_.subgroup_size > 32u) {
+      info_.preferred_coop_subgroup_size = 32u;
+    }
     if (enable_push_desc) {
       pfn_push_desc_ = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
           vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
@@ -454,16 +518,21 @@ Context::Context(int device_index, bool enable_validation) {
     pci.queueFamilyIndex = family;
     TELA_VK_CHECK(vkCreateCommandPool(device_, &pci, nullptr, &pool_));
 
+    std::array<VkCommandBuffer, k_cmd_ring> cbs{};
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cbai.commandPool = pool_;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    TELA_VK_CHECK(vkAllocateCommandBuffers(device_, &cbai, &cmd_));
+    cbai.commandBufferCount = static_cast<std::uint32_t>(k_cmd_ring);
+    TELA_VK_CHECK(vkAllocateCommandBuffers(device_, &cbai, cbs.data()));
 
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    TELA_VK_CHECK(vkCreateFence(device_, &fci, nullptr, &fence_));
+    for (std::size_t i = 0; i < k_cmd_ring; ++i) {
+      cmd_ring_[i].cmd = cbs[i];
+      TELA_VK_CHECK(vkCreateFence(device_, &fci, nullptr, &cmd_ring_[i].fence));
+    }
+    load_pipeline_cache();
   } catch (...) {
     reset();
     throw;
@@ -479,19 +548,25 @@ Context::Context(Context&& other) noexcept
       device_(std::exchange(other.device_, VK_NULL_HANDLE)),
       queue_(std::exchange(other.queue_, VK_NULL_HANDLE)),
       pool_(std::exchange(other.pool_, VK_NULL_HANDLE)),
-      cmd_(std::exchange(other.cmd_, VK_NULL_HANDLE)),
-      fence_(std::exchange(other.fence_, VK_NULL_HANDLE)),
+      pipeline_cache_(std::exchange(other.pipeline_cache_, VK_NULL_HANDLE)),
+      pipeline_cache_path_(std::move(other.pipeline_cache_path_)),
+      cmd_ring_(std::move(other.cmd_ring_)),
+      ring_idx_(std::exchange(other.ring_idx_, 0)),
+      in_flight_count_(std::exchange(other.in_flight_count_, 0)),
       pfn_push_desc_(std::exchange(other.pfn_push_desc_, nullptr)),
       upload_staging_(std::exchange(other.upload_staging_, StagingBuf{})),
       readback_staging_(std::exchange(other.readback_staging_, StagingBuf{})),
       upload_cursor_(std::exchange(other.upload_cursor_, 0)),
       upload_batch_depth_(std::exchange(other.upload_batch_depth_, 0)),
       upload_cmd_open_(std::exchange(other.upload_cmd_open_, false)),
+      slabs_(std::move(other.slabs_)),
       info_(std::move(other.info_)),
       validation_active_(std::exchange(other.validation_active_, false)),
       profile_active_(std::exchange(other.profile_active_, false)),
       cmd_recording_(std::exchange(other.cmd_recording_, false)),
-      profile_entries_(std::move(other.profile_entries_)) {}
+      profile_entries_(std::move(other.profile_entries_)) {
+  other.cmd_ring_ = {};
+}
 
 Context& Context::operator=(Context&& other) noexcept {
   if (this != &other) {
@@ -502,14 +577,19 @@ Context& Context::operator=(Context&& other) noexcept {
     device_ = std::exchange(other.device_, VK_NULL_HANDLE);
     queue_ = std::exchange(other.queue_, VK_NULL_HANDLE);
     pool_ = std::exchange(other.pool_, VK_NULL_HANDLE);
-    cmd_ = std::exchange(other.cmd_, VK_NULL_HANDLE);
-    fence_ = std::exchange(other.fence_, VK_NULL_HANDLE);
+    pipeline_cache_ = std::exchange(other.pipeline_cache_, VK_NULL_HANDLE);
+    pipeline_cache_path_ = std::move(other.pipeline_cache_path_);
+    cmd_ring_ = std::move(other.cmd_ring_);
+    other.cmd_ring_ = {};
+    ring_idx_ = std::exchange(other.ring_idx_, 0);
+    in_flight_count_ = std::exchange(other.in_flight_count_, 0);
     pfn_push_desc_ = std::exchange(other.pfn_push_desc_, nullptr);
     upload_staging_ = std::exchange(other.upload_staging_, StagingBuf{});
     readback_staging_ = std::exchange(other.readback_staging_, StagingBuf{});
     upload_cursor_ = std::exchange(other.upload_cursor_, 0);
     upload_batch_depth_ = std::exchange(other.upload_batch_depth_, 0);
     upload_cmd_open_ = std::exchange(other.upload_cmd_open_, false);
+    slabs_ = std::move(other.slabs_);
     info_ = std::move(other.info_);
     validation_active_ = std::exchange(other.validation_active_, false);
     profile_active_ = std::exchange(other.profile_active_, false);
@@ -521,6 +601,213 @@ Context& Context::operator=(Context&& other) noexcept {
 
 Context Context::create(int device_index, bool enable_validation) {
   return Context(device_index, enable_validation);
+}
+
+struct Context::Slab {
+  struct FreeBlock {
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
+  };
+  VkDevice device = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  void* mapped = nullptr;
+  VkDeviceSize capacity = 0;
+  std::uint32_t mem_type = 0;
+  bool host_coherent = false;
+  bool host_cached = false;
+  std::vector<FreeBlock> free_blocks;
+
+  ~Slab() noexcept {
+    if (device != VK_NULL_HANDLE && memory != VK_NULL_HANDLE) {
+      if (mapped) vkUnmapMemory(device, memory);
+      vkFreeMemory(device, memory, nullptr);
+    }
+  }
+};
+
+void Context::load_pipeline_cache() {
+  std::vector<char> initial;
+  try {
+    const std::filesystem::path base = parse::default_cache_dir();
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+    pipeline_cache_path_ =
+        base / std::format("vk_pcache_{:04x}_{:04x}_{:08x}.bin", info_.vendor_id, info_.device_id, info_.driver_version);
+    if (std::filesystem::is_regular_file(pipeline_cache_path_, ec) && !ec) {
+      std::ifstream in(pipeline_cache_path_, std::ios::binary | std::ios::ate);
+      if (in) {
+        const auto sz = in.tellg();
+        if (sz > 0 && sz <= (64LL << 20)) {
+          initial.resize(static_cast<std::size_t>(sz));
+          in.seekg(0);
+          if (!in.read(initial.data(), sz)) initial.clear();
+        }
+      }
+    }
+  } catch (...) {
+    initial.clear();
+  }
+  VkPipelineCacheCreateInfo pcci{};
+  pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  pcci.initialDataSize = initial.size();
+  pcci.pInitialData = initial.empty() ? nullptr : initial.data();
+  if (vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_) != VK_SUCCESS) {
+    pipeline_cache_ = VK_NULL_HANDLE;
+  }
+}
+
+void Context::save_pipeline_cache() noexcept {
+  if (device_ == VK_NULL_HANDLE || pipeline_cache_ == VK_NULL_HANDLE || pipeline_cache_path_.empty()) return;
+  try {
+    std::size_t bytes = 0;
+    if (vkGetPipelineCacheData(device_, pipeline_cache_, &bytes, nullptr) != VK_SUCCESS || bytes == 0 ||
+        bytes > (64u << 20)) {
+      return;
+    }
+    std::vector<std::byte> data(bytes);
+    if (vkGetPipelineCacheData(device_, pipeline_cache_, &bytes, data.data()) != VK_SUCCESS || bytes == 0) return;
+    const std::filesystem::path tmp =
+        pipeline_cache_path_.parent_path() /
+        (pipeline_cache_path_.filename().string() + "." + std::to_string(os::process_id()) + ".tmp");
+    if (std::FILE* f = os::open_file_write(tmp)) {
+      const bool ok = std::fwrite(data.data(), 1, bytes, f) == bytes;
+      if (ok) os::sync_file(f, tmp);
+      std::fclose(f);
+      if (ok) {
+        os::atomic_replace(tmp, pipeline_cache_path_, true);
+      } else {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+      }
+    }
+  } catch (...) {
+  }
+}
+
+bool Context::try_slab_alloc(std::uint32_t mem_type, VkDeviceSize size, VkDeviceSize align, bool map_memory,
+                             SlabAlloc& out) {
+  constexpr VkDeviceSize k_max_suballoc = VkDeviceSize(16) << 20;
+  constexpr VkDeviceSize k_slab_size = VkDeviceSize(64) << 20;
+  if (size == 0 || size > k_max_suballoc) return false;
+  const VkDeviceSize a = std::max<VkDeviceSize>(align, 256u);
+
+  auto try_carve = [&](const std::shared_ptr<Slab>& sl) -> bool {
+    for (std::size_t i = 0; i < sl->free_blocks.size(); ++i) {
+      const auto fb = sl->free_blocks[i];
+      const VkDeviceSize aligned = (fb.offset + (a - 1u)) & ~(a - 1u);
+      const VkDeviceSize pad = aligned - fb.offset;
+      if (pad > fb.size || fb.size - pad < size) continue;
+      const VkDeviceSize tail_off = aligned + size;
+      const VkDeviceSize tail_sz = (fb.offset + fb.size) - tail_off;
+      auto pos = sl->free_blocks.erase(sl->free_blocks.begin() + static_cast<std::ptrdiff_t>(i));
+      if (pad > 0) pos = std::next(sl->free_blocks.insert(pos, {fb.offset, pad}));
+      if (tail_sz > 0) sl->free_blocks.insert(pos, {tail_off, tail_sz});
+      out.slab = sl;
+      out.memory = sl->memory;
+      out.offset = aligned;
+      out.size = size;
+      out.mapped = sl->mapped ? static_cast<std::byte*>(sl->mapped) + aligned : nullptr;
+      out.host_coherent = sl->host_coherent;
+      out.host_cached = sl->host_cached;
+      return true;
+    }
+    return false;
+  };
+
+  for (const auto& sl : slabs_) {
+    if (sl->mem_type == mem_type && (sl->mapped != nullptr) == map_memory && try_carve(sl)) return true;
+  }
+  prune_empty_slabs();
+
+  auto sl = std::make_shared<Slab>();
+  sl->device = device_;
+  sl->capacity = k_slab_size;
+  sl->mem_type = mem_type;
+  sl->host_coherent = memory_type_has_flags(mem_type, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  sl->host_cached = memory_type_has_flags(mem_type, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+
+  VkMemoryAllocateInfo mai{};
+  mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  mai.allocationSize = k_slab_size;
+  mai.memoryTypeIndex = mem_type;
+  if (vkAllocateMemory(device_, &mai, nullptr, &sl->memory) != VK_SUCCESS) return false;
+  if (map_memory) {
+    if (vkMapMemory(device_, sl->memory, 0, k_slab_size, 0, &sl->mapped) != VK_SUCCESS) {
+      sl->mapped = nullptr;
+      return false;
+    }
+  }
+  sl->free_blocks.push_back({0, k_slab_size});
+  slabs_.push_back(sl);
+  return try_carve(sl);
+}
+
+void Context::release_slab_alloc(SlabAlloc& alloc) noexcept {
+  if (!alloc.slab) return;
+  auto& fb = alloc.slab->free_blocks;
+  VkDeviceSize off = alloc.offset;
+  VkDeviceSize sz = alloc.size;
+  auto it = fb.begin();
+  while (it != fb.end() && it->offset < off) ++it;
+  it = fb.insert(it, {off, sz});
+  if (it != fb.begin()) {
+    auto prev = std::prev(it);
+    if (prev->offset + prev->size == it->offset) {
+      prev->size += it->size;
+      it = fb.erase(it);
+      it = prev;
+    }
+  }
+  if (std::next(it) != fb.end()) {
+    auto nxt = std::next(it);
+    if (it->offset + it->size == nxt->offset) {
+      it->size += nxt->size;
+      fb.erase(nxt);
+    }
+  }
+  alloc = SlabAlloc{};
+}
+
+void Context::finish_slot_tracks(CmdSlot& slot) noexcept {
+  if (slot.tracked.empty()) return;
+  if (in_flight_count_ == 0) {
+    for (ComputePipeline* p : slot.tracked) {
+      if (p) p->reset_descriptors();
+    }
+    for (auto& other : cmd_ring_) {
+      for (ComputePipeline* p : other.tracked) {
+        if (p) p->reset_descriptors();
+      }
+      other.tracked.clear();
+    }
+  }
+}
+
+void Context::wait_slot(CmdSlot& slot) {
+  if (!slot.in_flight) return;
+  TELA_VK_CHECK(vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, UINT64_MAX));
+  slot.in_flight = false;
+  slot.keep_alive.clear();
+  if (in_flight_count_ > 0) --in_flight_count_;
+  finish_slot_tracks(slot);
+}
+
+void Context::prune_empty_slabs() noexcept {
+  slabs_.erase(std::remove_if(slabs_.begin(), slabs_.end(),
+                              [](const std::shared_ptr<Slab>& sl) {
+                                return sl && sl.use_count() == 1 && sl->free_blocks.size() == 1 &&
+                                       sl->free_blocks[0].size == sl->capacity;
+                              }),
+               slabs_.end());
+}
+
+void Context::wait_idle() {
+  if (!valid()) return;
+  if (upload_cmd_open_) flush_uploads();
+  for (auto& slot : cmd_ring_) {
+    if (slot.in_flight) wait_slot(slot);
+  }
+  prune_empty_slabs();
 }
 
 void Context::destroy_staging(StagingBuf& sb) noexcept {
@@ -577,18 +864,31 @@ void Context::UploadScope::flush() {
   }
 }
 
+void Context::abort_uploads() noexcept {
+  if (upload_batch_depth_ > 0) --upload_batch_depth_;
+  if (upload_cmd_open_) {
+    if (device_ != VK_NULL_HANDLE && cmd_ring_[ring_idx_].cmd != VK_NULL_HANDLE) {
+      (void)vkResetCommandBuffer(cmd_ring_[ring_idx_].cmd, 0);
+    }
+    cmd_recording_ = false;
+    upload_cmd_open_ = false;
+    upload_cursor_ = 0;
+  }
+}
+
 void Context::UploadScope::finish_noexcept() noexcept {
   if (!ctx) return;
+  if (std::uncaught_exceptions() > uncaught) {
+    ctx->abort_uploads();
+    ctx = nullptr;
+    return;
+  }
   try {
     flush();
   } catch (...) {
     if (ctx) {
+      ctx->abort_uploads();
       ctx->upload_batch_depth_ = 0;
-      if (ctx->upload_cmd_open_) {
-        ctx->abort_commands();
-        ctx->upload_cmd_open_ = false;
-        ctx->upload_cursor_ = 0;
-      }
       ctx = nullptr;
     }
   }
@@ -601,10 +901,11 @@ Context::UploadScope Context::batch_uploads() {
 
 void Context::flush_uploads() {
   if (!upload_cmd_open_) return;
-  cmd_barrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+  VkCommandBuffer cmd = cmd_ring_[ring_idx_].cmd;
+  cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
               VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-              VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+              VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                  VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
   upload_cmd_open_ = false;
   upload_cursor_ = 0;
   submit_and_wait();
@@ -627,11 +928,14 @@ void Context::staged_upload(VkBuffer dst, std::size_t dst_offset, const void* sr
     std::memcpy(static_cast<std::byte*>(upload_staging_.mapped) + off, src_b, chunk);
     if (!upload_cmd_open_) {
       if (cmd_recording_) throw std::logic_error("vulkan: staged_upload while command buffer recording");
-      TELA_VK_CHECK(vkResetCommandBuffer(cmd_, 0));
+      ring_idx_ = (ring_idx_ + 1u) % k_cmd_ring;
+      wait_slot(cmd_ring_[ring_idx_]);
+      VkCommandBuffer cmd = cmd_ring_[ring_idx_].cmd;
+      TELA_VK_CHECK(vkResetCommandBuffer(cmd, 0));
       VkCommandBufferBeginInfo bi{};
       bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
       bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-      TELA_VK_CHECK(vkBeginCommandBuffer(cmd_, &bi));
+      TELA_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
       cmd_recording_ = true;
       upload_cmd_open_ = true;
     }
@@ -639,7 +943,7 @@ void Context::staged_upload(VkBuffer dst, std::size_t dst_offset, const void* sr
     region.srcOffset = static_cast<VkDeviceSize>(off);
     region.dstOffset = static_cast<VkDeviceSize>(cur_dst);
     region.size = static_cast<VkDeviceSize>(chunk);
-    vkCmdCopyBuffer(cmd_, upload_staging_.buffer, dst, 1, &region);
+    vkCmdCopyBuffer(cmd_ring_[ring_idx_].cmd, upload_staging_.buffer, dst, 1, &region);
     upload_cursor_ = off + chunk;
     src_b += chunk;
     cur_dst += chunk;
@@ -653,6 +957,7 @@ void Context::staged_upload(VkBuffer dst, std::size_t dst_offset, const void* sr
 void Context::staged_download(VkBuffer src, std::size_t src_offset, void* dst, std::size_t bytes) {
   if (bytes == 0) return;
   if (upload_cmd_open_) flush_uploads();
+  wait_idle();
   ensure_staging(readback_staging_, bytes, true);
   auto* dst_b = static_cast<std::byte*>(dst);
   std::size_t remaining = bytes;
@@ -715,9 +1020,15 @@ void Context::reset() noexcept {
       upload_cursor_ = 0;
     }
     (void)vkDeviceWaitIdle(device_);
+    save_pipeline_cache();
+    if (pipeline_cache_ != VK_NULL_HANDLE) vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
+    slabs_.clear();
     destroy_staging(upload_staging_);
     destroy_staging(readback_staging_);
-    if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
+    for (auto& slot : cmd_ring_) {
+      if (slot.fence != VK_NULL_HANDLE) vkDestroyFence(device_, slot.fence, nullptr);
+      slot = {};
+    }
     if (pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, pool_, nullptr);
     vkDestroyDevice(device_, nullptr);
   }
@@ -729,8 +1040,10 @@ void Context::reset() noexcept {
   device_ = VK_NULL_HANDLE;
   queue_ = VK_NULL_HANDLE;
   pool_ = VK_NULL_HANDLE;
-  cmd_ = VK_NULL_HANDLE;
-  fence_ = VK_NULL_HANDLE;
+  pipeline_cache_ = VK_NULL_HANDLE;
+  pipeline_cache_path_.clear();
+  ring_idx_ = 0;
+  in_flight_count_ = 0;
   pfn_push_desc_ = nullptr;
   upload_cursor_ = 0;
   upload_batch_depth_ = 0;
@@ -739,6 +1052,14 @@ void Context::reset() noexcept {
   profile_active_ = false;
   cmd_recording_ = false;
   profile_entries_.clear();
+}
+
+bool Context::memory_type_has_flags(std::uint32_t mem_type, VkMemoryPropertyFlags flags) const noexcept {
+  if (physical_ == VK_NULL_HANDLE) return false;
+  VkPhysicalDeviceMemoryProperties mp{};
+  vkGetPhysicalDeviceMemoryProperties(physical_, &mp);
+  if (mem_type >= mp.memoryTypeCount) return false;
+  return (mp.memoryTypes[mem_type].propertyFlags & flags) == flags;
 }
 
 std::uint32_t Context::find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags required,
@@ -790,52 +1111,66 @@ void Context::begin_commands() {
   if (!valid()) throw std::logic_error("vulkan: begin_commands on empty context");
   if (upload_cmd_open_) flush_uploads();
   if (cmd_recording_) throw std::logic_error("vulkan: command buffer already recording");
-  TELA_VK_CHECK(vkResetCommandBuffer(cmd_, 0));
+  ring_idx_ = (ring_idx_ + 1u) % k_cmd_ring;
+  wait_slot(cmd_ring_[ring_idx_]);
+  VkCommandBuffer cmd = cmd_ring_[ring_idx_].cmd;
+  TELA_VK_CHECK(vkResetCommandBuffer(cmd, 0));
   VkCommandBufferBeginInfo bi{};
   bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  TELA_VK_CHECK(vkBeginCommandBuffer(cmd_, &bi));
+  TELA_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
   cmd_recording_ = true;
 }
 
 void Context::compute_barrier() {
-  cmd_barrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+  cmd_barrier(cmd_ring_[ring_idx_].cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
 void Context::transfer_to_compute_barrier() {
-  cmd_barrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+  cmd_barrier(cmd_ring_[ring_idx_].cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
 void Context::compute_to_transfer_barrier() {
-  cmd_barrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+  cmd_barrier(cmd_ring_[ring_idx_].cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 }
 
 void Context::compute_to_host_barrier() {
-  cmd_barrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+  cmd_barrier(cmd_ring_[ring_idx_].cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
               VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
 void Context::abort_commands() noexcept {
   if (!cmd_recording_) return;
-  (void)vkEndCommandBuffer(cmd_);
+  if (device_ != VK_NULL_HANDLE && cmd_ring_[ring_idx_].cmd != VK_NULL_HANDLE) {
+    (void)vkResetCommandBuffer(cmd_ring_[ring_idx_].cmd, 0);
+  }
   cmd_recording_ = false;
 }
 
-void Context::submit_and_wait() {
-  if (!cmd_recording_) throw std::logic_error("vulkan: submit_and_wait without begin_commands");
-  TELA_VK_CHECK(vkEndCommandBuffer(cmd_));
+void Context::submit_async(std::vector<ComputePipeline*> tracked, std::vector<Buffer> keep_alive) {
+  if (!cmd_recording_) throw std::logic_error("vulkan: submit_async without begin_commands");
+  CmdSlot& slot = cmd_ring_[ring_idx_];
+  TELA_VK_CHECK(vkEndCommandBuffer(slot.cmd));
   cmd_recording_ = false;
-  TELA_VK_CHECK(vkResetFences(device_, 1, &fence_));
+  TELA_VK_CHECK(vkResetFences(device_, 1, &slot.fence));
 
   VkSubmitInfo si{};
   si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   si.commandBufferCount = 1;
-  si.pCommandBuffers = &cmd_;
-  TELA_VK_CHECK(vkQueueSubmit(queue_, 1, &si, fence_));
-  TELA_VK_CHECK(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX));
+  si.pCommandBuffers = &slot.cmd;
+  TELA_VK_CHECK(vkQueueSubmit(queue_, 1, &si, slot.fence));
+  slot.in_flight = true;
+  slot.tracked = std::move(tracked);
+  slot.keep_alive = std::move(keep_alive);
+  ++in_flight_count_;
+}
+
+void Context::submit_and_wait() {
+  submit_async();
+  wait_idle();
 }
 
 Buffer::Buffer(Context& ctx, std::size_t bytes, MemoryUsage usage) : usage_(usage) {
@@ -857,9 +1192,15 @@ Buffer::Buffer(Context& ctx, std::size_t bytes, MemoryUsage usage) : usage_(usag
 
     VkMemoryPropertyFlags required = 0;
     VkMemoryPropertyFlags preferred = 0;
+    const bool direct_map_dl =
+        (usage == MemoryUsage::device_local) && ctx.info().is_integrated && ctx.info().has_host_visible_device_local;
     switch (usage) {
       case MemoryUsage::device_local:
         required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        if (direct_map_dl) {
+          preferred = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        }
         break;
       case MemoryUsage::host_upload:
         required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -875,16 +1216,34 @@ Buffer::Buffer(Context& ctx, std::size_t bytes, MemoryUsage usage) : usage_(usag
     }
 
     const std::uint32_t mem_type = ctx.find_memory_type(req.memoryTypeBits, required, preferred);
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mem_type;
-    TELA_VK_CHECK(vkAllocateMemory(device_, &mai, nullptr, &memory_));
-    TELA_VK_CHECK(vkBindBufferMemory(device_, buffer_, memory_, 0));
+    const bool is_hv_coherent = ctx.memory_type_has_flags(
+        mem_type, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const bool is_hv_cached = ctx.memory_type_has_flags(mem_type, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    const bool want_map =
+        (usage != MemoryUsage::device_local) || (direct_map_dl && is_hv_coherent && is_hv_cached);
 
-    if (usage != MemoryUsage::device_local) {
-      TELA_VK_CHECK(vkMapMemory(device_, memory_, 0, static_cast<VkDeviceSize>(bytes), 0, &mapped_));
-      host_coherent_ = true;
+    if (usage == MemoryUsage::device_local &&
+        ctx.try_slab_alloc(mem_type, req.size, req.alignment, want_map, slab_alloc_)) {
+      memory_ = slab_alloc_.memory;
+      mapped_ = slab_alloc_.mapped;
+      host_coherent_ = slab_alloc_.host_coherent;
+      host_cached_ = slab_alloc_.host_cached;
+      owns_memory_ = false;
+      TELA_VK_CHECK(vkBindBufferMemory(device_, buffer_, memory_, slab_alloc_.offset));
+    } else {
+      VkMemoryAllocateInfo mai{};
+      mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+      mai.allocationSize = req.size;
+      mai.memoryTypeIndex = mem_type;
+      TELA_VK_CHECK(vkAllocateMemory(device_, &mai, nullptr, &memory_));
+      owns_memory_ = true;
+      TELA_VK_CHECK(vkBindBufferMemory(device_, buffer_, memory_, 0));
+      host_coherent_ = is_hv_coherent;
+      host_cached_ = ctx.memory_type_has_flags(mem_type, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+
+      if (want_map) {
+        TELA_VK_CHECK(vkMapMemory(device_, memory_, 0, static_cast<VkDeviceSize>(bytes), 0, &mapped_));
+      }
     }
   } catch (...) {
     reset();
@@ -898,10 +1257,13 @@ Buffer::Buffer(Buffer&& other) noexcept
     : device_(std::exchange(other.device_, VK_NULL_HANDLE)),
       buffer_(std::exchange(other.buffer_, VK_NULL_HANDLE)),
       memory_(std::exchange(other.memory_, VK_NULL_HANDLE)),
+      slab_alloc_(std::exchange(other.slab_alloc_, Context::SlabAlloc{})),
       mapped_(std::exchange(other.mapped_, nullptr)),
       size_bytes_(std::exchange(other.size_bytes_, 0)),
       usage_(other.usage_),
-      host_coherent_(std::exchange(other.host_coherent_, false)) {}
+      host_coherent_(std::exchange(other.host_coherent_, false)),
+      host_cached_(std::exchange(other.host_cached_, false)),
+      owns_memory_(std::exchange(other.owns_memory_, false)) {}
 
 Buffer& Buffer::operator=(Buffer&& other) noexcept {
   if (this != &other) {
@@ -909,26 +1271,36 @@ Buffer& Buffer::operator=(Buffer&& other) noexcept {
     device_ = std::exchange(other.device_, VK_NULL_HANDLE);
     buffer_ = std::exchange(other.buffer_, VK_NULL_HANDLE);
     memory_ = std::exchange(other.memory_, VK_NULL_HANDLE);
+    slab_alloc_ = std::exchange(other.slab_alloc_, Context::SlabAlloc{});
     mapped_ = std::exchange(other.mapped_, nullptr);
     size_bytes_ = std::exchange(other.size_bytes_, 0);
     usage_ = other.usage_;
     host_coherent_ = std::exchange(other.host_coherent_, false);
+    host_cached_ = std::exchange(other.host_cached_, false);
+    owns_memory_ = std::exchange(other.owns_memory_, false);
   }
   return *this;
 }
 
 void Buffer::reset() noexcept {
   if (device_ != VK_NULL_HANDLE) {
-    if (mapped_ != nullptr && memory_ != VK_NULL_HANDLE) vkUnmapMemory(device_, memory_);
     if (buffer_ != VK_NULL_HANDLE) vkDestroyBuffer(device_, buffer_, nullptr);
-    if (memory_ != VK_NULL_HANDLE) vkFreeMemory(device_, memory_, nullptr);
+    if (slab_alloc_.slab) {
+      Context::release_slab_alloc(slab_alloc_);
+    } else if (owns_memory_ && memory_ != VK_NULL_HANDLE) {
+      if (mapped_ != nullptr) vkUnmapMemory(device_, memory_);
+      vkFreeMemory(device_, memory_, nullptr);
+    }
   }
   device_ = VK_NULL_HANDLE;
   buffer_ = VK_NULL_HANDLE;
   memory_ = VK_NULL_HANDLE;
+  slab_alloc_ = {};
   mapped_ = nullptr;
   size_bytes_ = 0;
   host_coherent_ = false;
+  host_cached_ = false;
+  owns_memory_ = false;
 }
 
 void Buffer::upload(Context& ctx, const void* src, std::size_t bytes, std::size_t dst_offset) {
@@ -937,6 +1309,7 @@ void Buffer::upload(Context& ctx, const void* src, std::size_t bytes, std::size_
   if (dst_offset > size_bytes_ || bytes > size_bytes_ - dst_offset)
     throw std::out_of_range("vulkan: Buffer::upload out of bounds");
   if (mapped_ != nullptr) {
+    if (ctx.has_in_flight()) ctx.wait_idle();
     std::memcpy(static_cast<std::byte*>(mapped_) + dst_offset, src, bytes);
     return;
   }
@@ -948,8 +1321,8 @@ void Buffer::download(Context& ctx, void* dst, std::size_t bytes, std::size_t sr
   if (!dst) throw std::invalid_argument("vulkan: Buffer::download null destination");
   if (src_offset > size_bytes_ || bytes > size_bytes_ - src_offset)
     throw std::out_of_range("vulkan: Buffer::download out of bounds");
-  if (mapped_ != nullptr) {
-    ctx.flush_uploads();
+  if (mapped_ != nullptr && (host_cached_ || bytes <= 4096u)) {
+    ctx.wait_idle();
     std::memcpy(dst, static_cast<const std::byte*>(mapped_) + src_offset, bytes);
     return;
   }
@@ -971,7 +1344,8 @@ void Buffer::copy_from(Context& ctx, const Buffer& src, std::size_t bytes, std::
     vkCmdCopyBuffer(cmd, src.handle(), buffer_, 1, &region);
     cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                    VK_ACCESS_SHADER_WRITE_BIT);
   });
 }
 
@@ -981,6 +1355,7 @@ void Buffer::fill_zero(Context& ctx, std::size_t bytes, std::size_t offset) {
   if (offset > size_bytes_ || len > size_bytes_ - offset)
     throw std::out_of_range("vulkan: Buffer::fill_zero out of bounds");
   if (mapped_ != nullptr) {
+    if (ctx.has_in_flight()) ctx.wait_idle();
     std::memset(static_cast<std::byte*>(mapped_) + offset, 0, len);
     return;
   }
@@ -998,7 +1373,8 @@ void Buffer::fill_zero(Context& ctx, std::size_t bytes, std::size_t offset) {
 
 ComputePipeline::ComputePipeline(Context& ctx, std::span<const std::uint32_t> spirv_words,
                                  std::uint32_t storage_buffer_count, std::uint32_t push_constant_bytes,
-                                 std::string_view entry, std::uint32_t max_sets, std::uint32_t spec_local_x)
+                                 std::string_view entry, std::uint32_t max_sets, std::uint32_t spec_local_x,
+                                 std::uint32_t required_subgroup_size)
     : device_(ctx.device()),
       pfn_push_desc_(ctx.cmd_push_descriptor_set()),
       binding_count_(storage_buffer_count),
@@ -1055,6 +1431,13 @@ ComputePipeline::ComputePipeline(Context& ctx, std::span<const std::uint32_t> sp
     spec_info.dataSize = sizeof(std::uint32_t);
     spec_info.pData = &spec_local_x;
 
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_req{};
+    sg_req.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    sg_req.requiredSubgroupSize = required_subgroup_size;
+    const bool use_sg_req = required_subgroup_size > 0u && ctx.info().subgroup_size_control_enabled &&
+                            required_subgroup_size >= ctx.info().min_subgroup_size &&
+                            required_subgroup_size <= ctx.info().max_subgroup_size;
+
     const std::string entry_name(entry);
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -1063,8 +1446,20 @@ ComputePipeline::ComputePipeline(Context& ctx, std::span<const std::uint32_t> sp
     cpci.stage.module = shader_;
     cpci.stage.pName = entry_name.c_str();
     if (spec_local_x > 0u) cpci.stage.pSpecializationInfo = &spec_info;
+    if (use_sg_req) {
+      cpci.stage.pNext = &sg_req;
+      if (ctx.info().has_compute_full_subgroups) {
+        cpci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+      }
+    }
     cpci.layout = layout_;
-    TELA_VK_CHECK(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline_));
+    VkResult rc = vkCreateComputePipelines(device_, ctx.pipeline_cache(), 1, &cpci, nullptr, &pipeline_);
+    if (rc != VK_SUCCESS && use_sg_req) {
+      cpci.stage.pNext = nullptr;
+      cpci.stage.flags = 0;
+      rc = vkCreateComputePipelines(device_, ctx.pipeline_cache(), 1, &cpci, nullptr, &pipeline_);
+    }
+    TELA_VK_CHECK(rc);
 
     slab_sets_ = max_sets;
     if (storage_buffer_count > 0 && !use_push_desc_) allocate_descriptor_slab(max_sets);
@@ -1206,14 +1601,17 @@ VkDescriptorSet ComputePipeline::write_descriptors(std::span<const BufferBinding
 
 void ComputePipeline::record_dispatch(VkCommandBuffer cmd, std::span<const BufferBinding> bindings,
                                       std::uint32_t group_x, std::uint32_t group_y, std::uint32_t group_z,
-                                      const void* push_data, std::uint32_t push_bytes) {
+                                      const void* push_data, std::uint32_t push_bytes, VkPipeline* bound_cache) {
   if (push_bytes > push_bytes_) {
     throw std::invalid_argument("vulkan: push constant payload exceeds pipeline layout");
   }
   if (push_bytes > 0 && !push_data) {
     throw std::invalid_argument("vulkan: null push constant data");
   }
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+  if (!bound_cache || *bound_cache != pipeline_) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+    if (bound_cache) *bound_cache = pipeline_;
+  }
   if (binding_count_ > 0) {
     if (use_push_desc_) {
       if (bindings.size() != binding_count_) {
@@ -1360,6 +1758,8 @@ double Timer::elapsed_ms() const {
 }
 
 Batch::Batch(Context& ctx, Timer* timer) : ctx_(ctx), timer_(timer) {
+  static std::atomic<std::uint64_t> next_batch_id{1};
+  id_ = next_batch_id.fetch_add(1, std::memory_order_relaxed);
   ctx_.begin_commands();
   if (timer_ && timer_->valid()) timer_->begin(ctx_.command_buffer());
   active_ = true;
@@ -1370,12 +1770,14 @@ Batch::~Batch() noexcept {
     active_ = false;
     ctx_.abort_commands();
     finish_tracks();
+    keep_alive_.clear();
   }
 }
 
 void Batch::barrier() {
   if (!active_) throw std::logic_error("vulkan: Batch::barrier after submit");
   ctx_.compute_barrier();
+  ++barrier_epoch_;
 }
 
 void Batch::compute_to_transfer_barrier() {
@@ -1426,6 +1828,10 @@ void Batch::track(ComputePipeline* pipeline) {
   tracked_.push_back(pipeline);
 }
 
+void Batch::keep_alive(Buffer buf) {
+  if (buf.valid()) keep_alive_.push_back(std::move(buf));
+}
+
 void Batch::finish_tracks() noexcept {
   for (ComputePipeline* p : tracked_) p->reset_descriptors();
   tracked_.clear();
@@ -1434,18 +1840,43 @@ void Batch::finish_tracks() noexcept {
 void Batch::submit() {
   if (!active_) return;
   if (timer_ && timer_->valid()) timer_->end(ctx_.command_buffer());
-  cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+  cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
               VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-              VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
-                  VK_ACCESS_SHADER_WRITE_BIT);
+              VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
   active_ = false;
+  bound_pipeline_ = VK_NULL_HANDLE;
   try {
     ctx_.submit_and_wait();
   } catch (...) {
     finish_tracks();
+    keep_alive_.clear();
     throw;
   }
   finish_tracks();
+  keep_alive_.clear();
+}
+
+void Batch::submit_async() {
+  if (!active_) return;
+  if (timer_ && timer_->valid()) timer_->end(ctx_.command_buffer());
+  cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                  VK_ACCESS_TRANSFER_WRITE_BIT);
+  active_ = false;
+  bound_pipeline_ = VK_NULL_HANDLE;
+  try {
+    ctx_.submit_async(std::move(tracked_), std::move(keep_alive_));
+    tracked_.clear();
+    keep_alive_.clear();
+  } catch (...) {
+    finish_tracks();
+    keep_alive_.clear();
+    throw;
+  }
 }
 
 }  // namespace tela::vk

@@ -673,10 +673,13 @@ std::array<std::string, 5> format_hud_lines(const HudSnapshot& s) {
                           : effective_tops(s.packed_rows, s.last_step_ms,
                                            !s.is_spark || (s.last_step_idx >= 0 && s.last_step_idx < 2),
                                            s.spark_topk);
+  const std::string tops_str = tops >= 10.0  ? std::format("{:.0f} TOPS", tops)
+                               : tops > 0.0  ? std::format("{:.1f} TOPS", tops)
+                                             : "-- TOPS";
   std::string line4 = std::format("{}{:<10}{} {}{}{}{}{}{}{}{}{}", pal::smoke500, "compute", pal::reset, pal::bone100,
                                   active_dense ? "dense" : std::format("spark {:.0f}%", s.spark_topk * 100.0f), sep,
                                   pal::smoke300, s.last_step_ms > 0.0 ? std::format("{:.1f} s/step", s.last_step_ms / 1000.0) : "-- s/step",
-                                  sep, pal::bone100, tops > 0.0 ? std::format("{:.0f} TOPS", tops) : "-- TOPS", pal::reset);
+                                  sep, pal::bone100, tops_str, pal::reset);
 
   auto fmt_stage = [](double ms) -> std::string { return ms >= 0.0 ? std::format("{:.1f} s", ms / 1000.0) : "--"; };
   const double live_dit_ms = (s.phase == HudPhase::sample) ? s.stage_elapsed_s * 1000.0 : s.dit_ms;
@@ -975,6 +978,7 @@ void PreviewHud::on_step_ready_host(const StepReady& r) {
     }
     last_step_t_ = now;
     if (r.steps > 0) snap_.steps = r.steps;
+    if (r.packed_rows > 0) snap_.packed_rows = r.packed_rows;
     if (r.dit_ms >= 0.0) snap_.dit_ms = r.dit_ms;
     if (r.step_tflops > 0.0) snap_.step_tflops = r.step_tflops;
     dirty_ = true;
@@ -1050,6 +1054,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
     }
     last_step_t_ = now;
     if (ev.steps > 0) snap_.steps = ev.steps;
+    if (ev.packed_rows > 0) snap_.packed_rows = ev.packed_rows;
     if (ev.dit_ms >= 0.0) snap_.dit_ms = ev.dit_ms;
     if (ev.step_tflops > 0.0) snap_.step_tflops = ev.step_tflops;
     dirty_ = true;
@@ -1166,7 +1171,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
         if (slot_seq_[std::size_t(wi)] == seq) slot_busy_[std::size_t(wi)] = false;
       });
       next_write_buf_ = 1 - wi;
-      const StepReady ready{this, wi, ev.step, ev.steps, nframes, channels, ev.video_h, ev.video_w,
+      const StepReady ready{this, wi, ev.step, ev.steps, nframes, channels, ev.video_h, ev.video_w, ev.packed_rows,
                             ev.stage_ms, ev.dit_ms, ev.step_tflops, seq};
       if (ev.is_device) {
 #ifndef TELA_BACKEND_VULKAN

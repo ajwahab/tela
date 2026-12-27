@@ -2,8 +2,12 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,6 +41,8 @@ struct DeviceInfo {
   std::uint32_t driver_version = 0;
   std::uint32_t device_type = 0;
   std::uint32_t subgroup_size = 0;
+  std::uint32_t min_subgroup_size = 0;
+  std::uint32_t max_subgroup_size = 0;
   std::uint32_t max_shared_mem_bytes = 0;
   std::uint32_t max_workgroup_invocations = 0;
   std::uint32_t max_push_constant_bytes = 0;
@@ -55,7 +61,11 @@ struct DeviceInfo {
   bool has_storage_8bit = false;
   bool has_coop_mat = false;
   bool has_coop_mat_fp16 = false;
+  bool has_coop_mat_bf16 = false;
   bool has_coop_mat_int8 = false;
+  bool has_subgroup_size_control = false;
+  bool has_compute_full_subgroups = false;
+  bool has_host_visible_device_local = false;
   bool has_bda = false;
   bool has_timeline_semaphore = false;
   bool has_sync2 = false;
@@ -64,6 +74,11 @@ struct DeviceInfo {
   bool coop_mat_enabled = false;
   bool fp16_enabled = false;
   bool push_descriptor_enabled = false;
+  bool subgroup_size_control_enabled = false;
+  bool timeline_semaphore_enabled = false;
+  bool sync2_enabled = false;
+  bool bda_enabled = false;
+  std::uint32_t preferred_coop_subgroup_size = 0;
 };
 
 const char* result_name(VkResult result) noexcept;
@@ -95,28 +110,33 @@ class Context {
   VkQueue queue() const noexcept { return queue_; }
   std::uint32_t queue_family() const noexcept { return info_.compute_queue_family; }
   VkCommandPool command_pool() const noexcept { return pool_; }
-  VkCommandBuffer command_buffer() const noexcept { return cmd_; }
+  VkCommandBuffer command_buffer() const noexcept { return cmd_ring_[ring_idx_].cmd; }
+  VkPipelineCache pipeline_cache() const noexcept { return pipeline_cache_; }
   PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set() const noexcept { return pfn_push_desc_; }
   bool validation_enabled() const noexcept { return validation_active_; }
   bool profile_enabled() const noexcept { return profile_active_; }
+  bool has_in_flight() const noexcept { return in_flight_count_ > 0; }
   bool valid() const noexcept { return device_ != VK_NULL_HANDLE; }
   explicit operator bool() const noexcept { return valid(); }
 
   std::uint32_t find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags required,
                                  VkMemoryPropertyFlags preferred = 0) const;
+  bool memory_type_has_flags(std::uint32_t mem_type, VkMemoryPropertyFlags flags) const noexcept;
   MemoryInfo memory_info() const noexcept;
 
   struct UploadScope {
     Context* ctx = nullptr;
+    int uncaught = 0;
     UploadScope() noexcept = default;
-    explicit UploadScope(Context* c) noexcept : ctx(c) {}
+    explicit UploadScope(Context* c) noexcept : ctx(c), uncaught(std::uncaught_exceptions()) {}
     UploadScope(const UploadScope&) = delete;
     UploadScope& operator=(const UploadScope&) = delete;
-    UploadScope(UploadScope&& o) noexcept : ctx(std::exchange(o.ctx, nullptr)) {}
+    UploadScope(UploadScope&& o) noexcept : ctx(std::exchange(o.ctx, nullptr)), uncaught(o.uncaught) {}
     UploadScope& operator=(UploadScope&& o) noexcept {
       if (this != &o) {
         finish_noexcept();
         ctx = std::exchange(o.ctx, nullptr);
+        uncaught = o.uncaught;
       }
       return *this;
     }
@@ -129,6 +149,7 @@ class Context {
 
   [[nodiscard]] UploadScope batch_uploads();
   void flush_uploads();
+  void abort_uploads() noexcept;
   void staged_upload(VkBuffer dst, std::size_t dst_offset, const void* src, std::size_t bytes);
   void staged_download(VkBuffer src, std::size_t src_offset, void* dst, std::size_t bytes);
   void record_profile_sample(std::string_view label, double ms) noexcept;
@@ -140,13 +161,28 @@ class Context {
   void compute_to_transfer_barrier();
   void compute_to_host_barrier();
   void abort_commands() noexcept;
+  void submit_async(std::vector<class ComputePipeline*> tracked = {}, std::vector<Buffer> keep_alive = {});
   void submit_and_wait();
+  void wait_idle();
+
+  struct Slab;
+  struct SlabAlloc {
+    std::shared_ptr<Slab> slab;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
+    void* mapped = nullptr;
+    bool host_coherent = false;
+    bool host_cached = false;
+  };
+  bool try_slab_alloc(std::uint32_t mem_type, VkDeviceSize size, VkDeviceSize align, bool map_memory, SlabAlloc& out);
+  static void release_slab_alloc(SlabAlloc& alloc) noexcept;
 
   template <class Fn>
   void run_commands(Fn&& fn) {
     begin_commands();
     try {
-      fn(cmd_);
+      fn(command_buffer());
     } catch (...) {
       abort_commands();
       throw;
@@ -168,8 +204,23 @@ class Context {
     std::uint64_t calls = 0;
   };
 
+  static constexpr std::size_t k_cmd_ring = 2;
+
+  struct CmdSlot {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool in_flight = false;
+    std::vector<class ComputePipeline*> tracked;
+    std::vector<Buffer> keep_alive;
+  };
+
   void ensure_staging(StagingBuf& sb, std::size_t min_bytes, bool readback);
   void destroy_staging(StagingBuf& sb) noexcept;
+  void wait_slot(CmdSlot& slot);
+  void finish_slot_tracks(CmdSlot& slot) noexcept;
+  void prune_empty_slabs() noexcept;
+  void load_pipeline_cache();
+  void save_pipeline_cache() noexcept;
 
   VkInstance instance_ = VK_NULL_HANDLE;
   VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
@@ -177,14 +228,18 @@ class Context {
   VkDevice device_ = VK_NULL_HANDLE;
   VkQueue queue_ = VK_NULL_HANDLE;
   VkCommandPool pool_ = VK_NULL_HANDLE;
-  VkCommandBuffer cmd_ = VK_NULL_HANDLE;
-  VkFence fence_ = VK_NULL_HANDLE;
+  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+  std::filesystem::path pipeline_cache_path_;
+  std::array<CmdSlot, k_cmd_ring> cmd_ring_{};
+  std::size_t ring_idx_ = 0;
+  std::size_t in_flight_count_ = 0;
   PFN_vkCmdPushDescriptorSetKHR pfn_push_desc_ = nullptr;
   StagingBuf upload_staging_{};
   StagingBuf readback_staging_{};
   std::size_t upload_cursor_ = 0;
   int upload_batch_depth_ = 0;
   bool upload_cmd_open_ = false;
+  std::vector<std::shared_ptr<Slab>> slabs_;
   DeviceInfo info_{};
   bool validation_active_ = false;
   bool profile_active_ = false;
@@ -226,10 +281,13 @@ class Buffer {
   VkDevice device_ = VK_NULL_HANDLE;
   VkBuffer buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
+  Context::SlabAlloc slab_alloc_{};
   void* mapped_ = nullptr;
   std::size_t size_bytes_ = 0;
   MemoryUsage usage_ = MemoryUsage::device_local;
   bool host_coherent_ = false;
+  bool host_cached_ = false;
+  bool owns_memory_ = false;
 };
 
 struct BufferBinding {
@@ -243,7 +301,8 @@ class ComputePipeline {
   ComputePipeline() noexcept = default;
   ComputePipeline(Context& ctx, std::span<const std::uint32_t> spirv_words, std::uint32_t storage_buffer_count,
                   std::uint32_t push_constant_bytes = 0, std::string_view entry = "main",
-                  std::uint32_t max_sets = 64, std::uint32_t spec_local_x = 0);
+                  std::uint32_t max_sets = 64, std::uint32_t spec_local_x = 0,
+                  std::uint32_t required_subgroup_size = 0);
   ~ComputePipeline() noexcept;
   ComputePipeline(const ComputePipeline&) = delete;
   ComputePipeline& operator=(const ComputePipeline&) = delete;
@@ -256,7 +315,7 @@ class ComputePipeline {
 
   void record_dispatch(VkCommandBuffer cmd, std::span<const BufferBinding> bindings, std::uint32_t group_x,
                        std::uint32_t group_y = 1, std::uint32_t group_z = 1, const void* push_data = nullptr,
-                       std::uint32_t push_bytes = 0);
+                       std::uint32_t push_bytes = 0, VkPipeline* bound_cache = nullptr);
 
   void dispatch(Context& ctx, std::span<const BufferBinding> bindings, std::uint32_t group_x,
                 std::uint32_t group_y = 1, std::uint32_t group_z = 1, const void* push_data = nullptr,
@@ -355,6 +414,9 @@ class Batch {
   Batch& operator=(const Batch&) = delete;
 
   VkCommandBuffer cmd() const noexcept { return ctx_.command_buffer(); }
+  VkPipeline* bound_pipeline_cache() noexcept { return &bound_pipeline_; }
+  std::uint64_t id() const noexcept { return id_; }
+  std::uint64_t barrier_epoch() const noexcept { return barrier_epoch_; }
   void barrier();
   void compute_to_transfer_barrier();
   void transfer_to_compute_barrier();
@@ -362,7 +424,9 @@ class Batch {
   void copy_buffer_raw(BufferBinding src, BufferBinding dst, std::size_t bytes);
   void fill_zero(BufferBinding dst, std::size_t bytes);
   void track(ComputePipeline* pipeline);
+  void keep_alive(Buffer buf);
   void submit();
+  void submit_async();
   bool active() const noexcept { return active_; }
 
  private:
@@ -371,6 +435,10 @@ class Batch {
   Context& ctx_;
   Timer* timer_ = nullptr;
   std::vector<ComputePipeline*> tracked_;
+  std::vector<Buffer> keep_alive_;
+  VkPipeline bound_pipeline_ = VK_NULL_HANDLE;
+  std::uint64_t id_ = 0;
+  std::uint64_t barrier_epoch_ = 0;
   bool active_ = false;
 };
 

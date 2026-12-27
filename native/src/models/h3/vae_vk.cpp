@@ -104,23 +104,6 @@ std::vector<std::uint8_t> ImageDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
     }
   }
   vk::Buffer d_z = vk_nn::upload_f32_vec(ctx, z);
-  if (post_q_w_.valid()) {
-    vk::Buffer d_pq(ctx, z.size() * sizeof(float), vk::MemoryUsage::device_local);
-    vk::Batch b(ctx);
-    const auto pb = vk_ops::whole(post_q_b_);
-    ops.record_conv2d(b, vk_ops::whole(d_z), vk_ops::whole(post_q_w_), post_q_b_.valid() ? &pb : nullptr,
-                      vk_ops::whole(d_pq), {1, c, lat_h, lat_w, c, 1, 1, 1, 0, false});
-    b.submit();
-    d_z = std::move(d_pq);
-  }
-  d_z.download(ctx, z.data(), z.size() * sizeof(float));
-
-  std::vector<float> tok_in(std::size_t(hw) * c);
-  for (int i = 0; i < hw; ++i) {
-    for (int ch = 0; ch < c; ++ch) tok_in[std::size_t(i) * c + ch] = z[std::size_t(ch) * hw + i];
-  }
-  const vk::Buffer d_tin = vk_nn::upload_bf16_vec(ctx, tok_in);
-
   const int ps = cfg_.patch_size;
   const int out_h = lat_h * ps, out_w = lat_w * ps;
   const std::size_t al = ctx.info().min_storage_buffer_align;
@@ -130,21 +113,36 @@ std::vector<std::uint8_t> ImageDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
   const std::size_t canvas_b = round_up(std::size_t(3) * out_h * out_w * sizeof(float), al);
   const std::size_t wsum_b = round_up(std::size_t(out_h) * out_w * sizeof(float), al);
   const std::size_t rgba_b = round_up(std::size_t(out_h) * out_w * sizeof(std::uint32_t), al);
-  vk::Arena arena(ctx, h_b * 10u + ff_b + proj_b + canvas_b + wsum_b + rgba_b + al * 20u,
+  const std::size_t pq_b = round_up(z.size() * sizeof(float), al);
+  const std::size_t tin_b = round_up(std::size_t(hw) * c * 2u, al);
+  vk::Arena arena(ctx, h_b * 10u + ff_b + proj_b + canvas_b + wsum_b + rgba_b + pq_b + tin_b + al * 20u,
                   vk::MemoryUsage::device_local);
 
   const vk::BufferBinding h = arena.alloc(std::size_t(total_tok) * d * 2u);
   const vk::BufferBinding d_rgba = arena.alloc(std::size_t(out_h) * out_w * sizeof(std::uint32_t));
   {
+    auto sc = arena.scope();
+    const vk::BufferBinding d_tin = arena.alloc(std::size_t(hw) * c * 2u);
+    vk::BufferBinding z_src = vk_ops::whole(d_z);
     vk::Batch b(ctx);
-    x_emb_.record(b, ops, vk_ops::whole(d_tin), {h.buffer, h.offset, std::size_t(hw) * d * 2u}, hw);
+    if (post_q_w_.valid()) {
+      const vk::BufferBinding d_pq = arena.alloc(z.size() * sizeof(float));
+      const auto pb = vk_ops::whole(post_q_b_);
+      ops.record_conv2d(b, z_src, vk_ops::whole(post_q_w_), post_q_b_.valid() ? &pb : nullptr, d_pq,
+                        {1, c, lat_h, lat_w, c, 1, 1, 1, 0, false});
+      b.barrier();
+      z_src = d_pq;
+    }
+    ops.record_patchify(b, z_src, d_tin, 1, c, lat_h, lat_w, 1, false);
+    b.barrier();
+    x_emb_.record(b, ops, d_tin, {h.buffer, h.offset, std::size_t(hw) * d * 2u}, hw);
     if (cfg_.reg_tokens > 0 && reg_tokens_.valid()) {
       b.compute_to_transfer_barrier();
       b.copy_buffer_raw(vk_ops::whole(reg_tokens_),
                         {h.buffer, h.offset + std::size_t(hw) * d * 2u, std::size_t(cfg_.reg_tokens) * d * 2u},
                         std::size_t(cfg_.reg_tokens) * d * 2u);
     }
-    b.submit();
+    b.submit_async();
   }
 
   for (const auto& blk : blocks_) {
@@ -173,10 +171,10 @@ std::vector<std::uint8_t> ImageDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
     b.barrier();
     blk.out.record(b, ops, ao, po, total_tok);
     b.barrier();
-    ops.record_gated_add_bf16(b, h, po, vk_ops::whole(blk.scale1), total_tok, d, false);
-    b.barrier();
     const auto n2 = vk_ops::whole(blk.norm2_w);
-    ops.record_rmsnorm_bf16(b, h, &n2, nullptr, nullptr, nullptr, nullptr, u, total_tok, d, cfg_.eps);
+    const auto sc1 = vk_ops::whole(blk.scale1);
+    ops.record_rmsnorm_bf16_slice(b, h, &n2, nullptr, nullptr, &po, &sc1, u,
+                                  {total_tok, d, cfg_.eps, 0, 0, 0, 0, 0, false, true, false, false});
     b.barrier();
     blk.w1.record(b, ops, u, gu, total_tok);
     b.barrier();
@@ -689,6 +687,23 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
         b.submit();
       }
 
+      auto rec_vae_lin = [&](vk::Batch& b, const vk_nn::Linear& lin, bool convrot, vk::BufferBinding x,
+                             vk::BufferBinding y, vk::BufferBinding rbuf, int rows, int in_cols) {
+        if (convrot && (in_cols % 256) == 0) {
+          if (lin.format == vk_nn::WeightFormat::int8 && lin.lora_branches.empty()) {
+            const vk::BufferBinding bb = vk_ops::whole(lin.bias);
+            ops.record_gemm_int8_convrot(b, x, vk_ops::whole(lin.weight), vk_ops::whole(lin.scale),
+                                         lin.has_bias() ? &bb : nullptr, y, rows, lin.out_features, in_cols);
+            return;
+          }
+          ops.record_convrot256_bf16(b, x, rbuf, rows, in_cols);
+          b.barrier();
+          lin.record(b, ops, rbuf, y, rows);
+        } else {
+          lin.record(b, ops, x, y, rows);
+        }
+      };
+
       for (const VideoBlock& blk : blocks_) {
         {
           auto sc = arena.scope();
@@ -704,13 +719,7 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
           const auto n1 = vk_ops::whole(blk.norm1_w);
           ops.record_rmsnorm_bf16(b, h, &n1, nullptr, nullptr, nullptr, nullptr, u, total_rows, d, cfg_.eps);
           b.barrier();
-          vk::BufferBinding qkv_in = u;
-          if (blk.qkv_convrot && (d % 256) == 0) {
-            ops.record_convrot256_bf16(b, u, rbuf, total_rows, d);
-            b.barrier();
-            qkv_in = rbuf;
-          }
-          blk.qkv.record(b, ops, qkv_in, qkv, total_rows);
+          rec_vae_lin(b, blk.qkv, blk.qkv_convrot, u, qkv, rbuf, total_rows, d);
           b.barrier();
           ops.record_qkv_split_bf16(b, qkv, &rope_b, qb, kb, vb,
                                     {total_rows, cfg_.heads, cfg_.head_dim, cfg_.rope_pairs, rows_per_tile, cfg_.eps,
@@ -719,19 +728,12 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
           ops.record_attn_bf16(b, qb, kb, vb, ao,
                                {rows_per_tile, rows_per_tile, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false, B});
           b.barrier();
-          vk::BufferBinding out_in = ao;
-          if (blk.out_convrot && (d % 256) == 0) {
-            ops.record_convrot256_bf16(b, ao, rbuf, total_rows, d);
-            b.barrier();
-            out_in = rbuf;
-          }
-          blk.out.record(b, ops, out_in, u, total_rows);
-          b.barrier();
-          ops.record_gated_add_bf16(b, h, u, vk_ops::whole(blk.scale1), total_rows, d, false);
+          rec_vae_lin(b, blk.out, blk.out_convrot, ao, u, rbuf, total_rows, d);
           b.submit();
         }
         {
           auto sc = arena.scope();
+          const vk::BufferBinding po = arena.alloc(std::size_t(total_rows) * d * 2u);
           const vk::BufferBinding u = arena.alloc(std::size_t(total_rows) * d * 2u);
           const vk::BufferBinding rbuf = arena.alloc(std::size_t(total_rows) * d * 2u);
           const vk::BufferBinding gu = arena.alloc(std::size_t(total_rows) * 2u * cfg_.ff_dim * 2u);
@@ -740,25 +742,15 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
 
           vk::Batch b(ctx);
           const auto n2 = vk_ops::whole(blk.norm2_w);
-          ops.record_rmsnorm_bf16(b, h, &n2, nullptr, nullptr, nullptr, nullptr, u, total_rows, d, cfg_.eps);
+          const auto sc1 = vk_ops::whole(blk.scale1);
+          ops.record_rmsnorm_bf16_slice(b, h, &n2, nullptr, nullptr, &po, &sc1, u,
+                                        {total_rows, d, cfg_.eps, 0, 0, 0, 0, 0, false, true, false, false});
           b.barrier();
-          vk::BufferBinding w1_in = u;
-          if (blk.w1_convrot && (d % 256) == 0) {
-            ops.record_convrot256_bf16(b, u, rbuf, total_rows, d);
-            b.barrier();
-            w1_in = rbuf;
-          }
-          blk.w1.record(b, ops, w1_in, gu, total_rows);
+          rec_vae_lin(b, blk.w1, blk.w1_convrot, u, gu, rbuf, total_rows, d);
           b.barrier();
           ops.record_swiglu_bf16(b, gu, mid, total_rows, cfg_.ff_dim);
           b.barrier();
-          vk::BufferBinding w2_in = mid;
-          if (blk.w2_convrot && (cfg_.ff_dim % 256) == 0) {
-            ops.record_convrot256_bf16(b, mid, mid_r, total_rows, cfg_.ff_dim);
-            b.barrier();
-            w2_in = mid_r;
-          }
-          blk.w2.record(b, ops, w2_in, u, total_rows);
+          rec_vae_lin(b, blk.w2, blk.w2_convrot, mid, u, mid_r, total_rows, cfg_.ff_dim);
           b.barrier();
           ops.record_gated_add_bf16(b, h, u, vk_ops::whole(blk.scale2), total_rows, d, false);
           b.submit();
@@ -788,12 +780,16 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
         }
 
         if (last_batch_in_chunk) {
-          ops.record_vae_unpatch_blend(b, nullptr, canvas_b, wsum_b, nullptr, nullptr,
-                                       {2, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, 0, 0, 0, 0, kept_n});
-          b.barrier();
+          const bool need_ov_save = (!still && part1_len > 0 && ch < num_chunks - 1);
+          if (need_ov_save) {
+            ops.record_vae_unpatch_blend(b, nullptr, canvas_b, wsum_b, nullptr, nullptr,
+                                         {2, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, 0, 0, 0, 0, kept_n});
+            b.barrier();
+          }
+          const int emit_mode = need_ov_save ? 1 : 3;
           if (still) {
             ops.record_vae_unpatch_blend(b, nullptr, canvas_b, wsum_b, nullptr, &rgba_b,
-                                         {1, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, 1, 0, 0, 1, 0});
+                                         {emit_mode, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, 1, 0, 0, 1, 0});
             emitted_frames = 1;
           } else {
             if (part0_len > 0) {
@@ -802,7 +798,7 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
               if (emit > 0) {
                 ops.record_vae_unpatch_blend(
                     b, nullptr, canvas_b, wsum_b, ext > 0 ? &prev_b : nullptr, &rgba_b,
-                    {1, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, emit, ext, 0, 1,
+                    {emit_mode, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, emit, ext, 0, 1,
                      static_cast<int>(std::size_t(emitted_frames) * frame_hw)});
                 emitted_frames += emit;
               }
@@ -815,7 +811,7 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
                   b.barrier();
                   ops.record_vae_unpatch_blend(
                       b, nullptr, canvas_b, wsum_b, nullptr, &rgba_b,
-                      {1, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, emit, 0, part0_len, 1,
+                      {emit_mode, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, emit, 0, part0_len, 1,
                        static_cast<int>(std::size_t(emitted_frames) * frame_hw)});
                   emitted_frames += emit;
                 }
