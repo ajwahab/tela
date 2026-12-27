@@ -6,13 +6,13 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufX { uint x_words[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufSmooth { uint sm_words[]; };
-layout(set = 0, binding = 2, std430) writeonly buffer BufOut { float out_vals[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufOut { uint out_words[]; };
 
 layout(push_constant) uniform Push {
   uint rows;
   uint cols;
   uint group_size; // 64, 128, or 256
-  uint has_smooth;
+  uint flags;      // bit 0: has_smooth, bit 1: out_bf16
 } pc;
 
 float read_bf16_x(uint idx) {
@@ -27,33 +27,42 @@ float read_bf16_sm(uint idx) {
   return uintBitsToFloat(h << 16u);
 }
 
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
 shared float s_buf[256];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint gs = pc.group_size;
-  uint groups_per_wg = 256u / gs;
-  uint local_grp = tid / gs;
-  uint lid = tid - local_grp * gs;
+  uint g_shift = uint(findLSB(gs));
+  uint groups_per_wg = 256u >> g_shift;
+  uint local_grp = tid >> g_shift;
+  uint lid = tid & (gs - 1u);
   uint global_grp = gl_WorkGroupID.x * groups_per_wg + local_grp;
-  uint groups_per_row = pc.cols / gs;
+  uint groups_per_row = pc.cols >> g_shift;
   uint total_groups = pc.rows * groups_per_row;
   bool valid = (global_grp < total_groups);
 
   uint row = valid ? (global_grp / groups_per_row) : 0u;
   uint grp = valid ? (global_grp - row * groups_per_row) : 0u;
-  uint col_base = grp * gs;
+  uint col_base = grp << g_shift;
 
   float v = 0.0;
   if (valid) {
     v = read_bf16_x(row * pc.cols + col_base + lid);
-    if (pc.has_smooth != 0u) {
+    if ((pc.flags & 1u) != 0u) {
       float s = read_bf16_sm(col_base + lid);
       v = (s != 0.0) ? (v / s) : v;
     }
   }
 
-  // Register-only butterfly stages within each subgroup (zero barriers, zero LDS traffic).
   uint sg_sz = gl_SubgroupSize;
   uint sg_limit = min(gs, sg_sz);
   for (uint step = 1u; step < sg_limit; step <<= 1u) {
@@ -61,7 +70,6 @@ void main() {
     v = ((lid & step) == 0u) ? (v + partner) : (partner - v);
   }
 
-  // Remaining cross-subgroup stages (0 stages for gs<=sg_sz, 1-2 stages for gs=128/256).
   if (gs > sg_sz) {
     s_buf[tid] = v;
     barrier();
@@ -74,7 +82,14 @@ void main() {
     }
   }
 
-  if (valid) {
-    out_vals[row * pc.cols + col_base + lid] = v * inversesqrt(float(gs));
+  float out_v = v * inversesqrt(float(gs));
+  if ((pc.flags & 2u) != 0u) {
+    float partner_v = subgroupShuffleXor(out_v, 1u);
+    if (valid && ((lid & 1u) == 0u)) {
+      uint idx = (row * pc.cols + col_base + lid) >> 1u;
+      out_words[idx] = f32_to_bf16_bits(out_v) | (f32_to_bf16_bits(partner_v) << 16u);
+    }
+  } else if (valid) {
+    out_words[row * pc.cols + col_base + lid] = floatBitsToUint(out_v);
   }
 }

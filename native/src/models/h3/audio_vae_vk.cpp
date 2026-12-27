@@ -259,34 +259,35 @@ std::vector<float> Decoder::decode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, c
       {
         vk::Batch b(ctx);
         run_conv(b, st.up, cur, up_out, cur_rows, next_rows, st.stride, 1, (st.up.taps - st.stride) / 2, 1, false);
-        b.submit();
+        b.submit_async();
       }
       for (int j = 0; j < 3; ++j) {
         const AmpBlock& blk = st.resblocks[j];
         vk::Batch b(ctx);
-        b.copy_buffer(up_out, rb_x, stage_bytes);
+        const vk::BufferBinding work_x = (j < 2) ? rb_x : up_out;
+        if (j < 2) b.copy_buffer(up_out, work_x, stage_bytes);
         for (int m = 0; m < 3; ++m) {
           const int d = k_dilations[m];
           const int k = blk.convs1[m].taps;
-          run_act(b, blk.acts[2 * m], rb_x, tmp1, next_rows, next_cols);
+          run_act(b, blk.acts[2 * m], work_x, tmp1, next_rows, next_cols);
           b.barrier();
           run_conv(b, blk.convs1[m], tmp1, tmp2, next_rows, next_rows, 1, d, (k * d - d) / 2, 0, false);
           b.barrier();
           run_act(b, blk.acts[2 * m + 1], tmp2, tmp1, next_rows, next_cols);
           b.barrier();
-          run_conv(b, blk.convs2[m], tmp1, rb_x, next_rows, next_rows, 1, 1, (blk.convs2[m].taps - 1) / 2, 0, true);
+          run_conv(b, blk.convs2[m], tmp1, work_x, next_rows, next_rows, 1, 1, (blk.convs2[m].taps - 1) / 2, 0, true);
           b.barrier();
         }
         if (j == 0) {
-          b.copy_buffer(rb_x, acc, stage_bytes);
+          b.copy_buffer(work_x, acc, stage_bytes);
         } else {
-          ops.record_audio_add_f32(b, rb_x, acc, stage_elems);
+          ops.record_audio_add_f32(b, work_x, acc, stage_elems);
           if (j == 2) {
             b.barrier();
             ops.record_audio_scale_f32(b, acc, up_out, stage_elems, 1.0f / 3.0f);
           }
         }
-        b.submit();
+        b.submit_async();
       }
 
       cur = up_out;

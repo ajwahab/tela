@@ -287,7 +287,6 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   {
     vk::Batch b(ctx);
     auto sc = arena.scope();
-    const vk::BufferBinding img_tmp = arena.alloc(std::size_t(l_img_all) * d * 2u);
     if (text_hit) {
       b.copy_buffer({&ws.d_text_proj, 0u, std::size_t(l_text) * d * 2u}, h_text, std::size_t(l_text) * d * 2u);
     } else {
@@ -302,9 +301,14 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       ws.cached_l_text = l_text;
       ws.cached_llm_cond = llm_cond;
     }
-    input_proj_.record(b, ops, z_b, img_tmp, l_img_all, &arena);
-    b.barrier();
-    b.copy_buffer(img_tmp, h_img_all_off, std::size_t(l_img_all) * d * 2u);
+    if ((h_img_all_off.offset % al) == 0u) {
+      input_proj_.record(b, ops, z_b, h_img_all_off, l_img_all, &arena);
+    } else {
+      const vk::BufferBinding img_tmp = arena.alloc(std::size_t(l_img_all) * d * 2u);
+      input_proj_.record(b, ops, z_b, img_tmp, l_img_all, &arena);
+      b.barrier();
+      b.copy_buffer(img_tmp, h_img_all_off, std::size_t(l_img_all) * d * 2u);
+    }
     b.barrier();
 
     ops.record_add_slice_bf16(b, h, vk_ops::whole(embed_image_ind_), h,
@@ -337,7 +341,8 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     b.copy_buffer(adaln_slot, final_silu, std::size_t(cfg_.adaln_dim) * 2u);
     b.barrier();
     ops.record_silu_bf16(b, final_silu, nullptr, std::size_t(cfg_.adaln_dim));
-    b.submit();
+    if (d_llm.valid()) b.keep_alive(std::move(d_llm));
+    b.submit_async();
   }
 
   for (int i = 0; i < cfg_.num_layers; ++i) {
@@ -384,8 +389,6 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     else ops.record_attn_bf16(*b, qb, kb, vb, ao, ap);
     b->barrier();
     blk.o.record(*b, ops, ao, po, l_total, &arena);
-    b->barrier();
-    ops.record_gated_add_bf16_slice(*b, h, po, mod_bf16, {l_total, d, true, true, 0, 0, d});
     if (l_total > 2048) {
       b->submit();
       b.emplace(ctx);
@@ -394,8 +397,8 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     }
 
     const auto n2w = vk_ops::whole(blk.norm2_w);
-    ops.record_rmsnorm_bf16_slice(*b, h, &n2w, nullptr, &mod_bf16, nullptr, nullptr, u,
-                                  {l_total, d, cfg_.rms_eps, 0, 0, 0, 2 * d, 0, true});
+    ops.record_rmsnorm_bf16_slice(*b, h, &n2w, nullptr, &mod_bf16, &po, &mod_bf16, u,
+                                  {l_total, d, cfg_.rms_eps, 0, 0, 0, 2 * d, d, true, true, false, true});
     b->barrier();
     blk.w13.record(*b, ops, u, gu, l_total, &arena);
     b->barrier();
@@ -404,7 +407,8 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     blk.w2.record(*b, ops, mid, po, l_total, &arena);
     b->barrier();
     ops.record_gated_add_bf16_slice(*b, h, po, mod_bf16, {l_total, d, true, true, 0, 0, 3 * d});
-    b->submit();
+    if (l_total > 1024) b->submit();
+    else b->submit_async();
   }
 
   {

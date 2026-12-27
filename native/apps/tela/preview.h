@@ -118,7 +118,7 @@ class PreviewHud {
   struct BlockTick { PreviewHud* hud; int step, steps, block, blocks; };
   struct StepReady {
     PreviewHud* hud;
-    int buf_idx, step, steps, num_frames, video_h, video_w;
+    int buf_idx, step, steps, num_frames, video_h, video_w, packed_rows;
     double step_ms, dit_ms, step_tflops;
     std::uint64_t seq;
   };

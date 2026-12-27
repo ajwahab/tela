@@ -278,7 +278,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   const std::size_t mh_b = round_up(std::size_t(std::max(vid_rows, txt_rows)) * mlp_h * sizeof(BF16), al);
   const std::size_t mod6_b = round_up(std::size_t(6) * d * sizeof(BF16), al);
   const std::size_t attn_peak = vr_b * 4u + tr_b * 5u + all_b * 4u;
-  const std::size_t mlp_peak = std::max(vr_b, tr_b) * 2u + mh_b * 2u;
+  const std::size_t mlp_peak = vr_b + tr_b + std::max(vr_b, tr_b) * 2u + mh_b * 2u;
   const std::size_t scratch_b = vr_b + tr_b + mod6_b * 3u + std::max(attn_peak, mlp_peak) + lora_ws +
                                 round_up(std::size_t(vid_rows) * cfg_.vid_out_rows * sizeof(BF16), al) + al * 32u;
   if (ws.arena_cap < scratch_b) {
@@ -326,7 +326,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       b.barrier();
       b.copy_buffer(txt, vk_ops::whole(cached_txt), txt_b);
     }
-    b.submit();
+    b.submit_async();
   }
 
   for (int i = 0; i < cfg_.depth; ++i) {
@@ -338,6 +338,8 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     auto layer_sc = arena.scope();
     const vk::BufferBinding mv = arena.alloc(std::size_t(6) * d * sizeof(BF16));
     const vk::BufferBinding mt = blk.shared ? mv : arena.alloc(std::size_t(6) * d * sizeof(BF16));
+    const vk::BufferBinding vn = arena.alloc(vid_b);
+    const vk::BufferBinding tn = arena.alloc(txt_b);
 
     std::optional<vk::Batch> b;
     b.emplace(ctx);
@@ -349,8 +351,6 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
 
     {
       auto asc = arena.scope();
-      const vk::BufferBinding vn = arena.alloc(vid_b);
-      const vk::BufferBinding tn = arena.alloc(txt_b);
       const vk::BufferBinding vqkv = arena.alloc(std::size_t(vid_rows) * 3 * d * sizeof(BF16));
       const vk::BufferBinding tqkv = arena.alloc(std::size_t(txt_rows) * 3 * d * sizeof(BF16));
       const vk::BufferBinding q_all = arena.alloc(std::size_t(total_rows) * d * sizeof(BF16));
@@ -397,8 +397,6 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
 
       const vk::BufferBinding va{a_all.buffer, a_all.offset, vid_b};
       bv.out.record(*b, ops, va, vn, vid_rows, &arena);
-      b->barrier();
-      ops.record_gated_add_bf16_slice(*b, vid, vn, mv, {vid_rows, d, false, true, 0, 0, 2 * d});
 
       if (!is_final) {
         if (((a_all.offset + vid_b) % al) == 0u) {
@@ -410,8 +408,6 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
           b->barrier();
           bt.out.record(*b, ops, ta, tn, txt_rows, &arena);
         }
-        b->barrier();
-        ops.record_gated_add_bf16_slice(*b, txt, tn, mt, {txt_rows, d, false, true, 0, 0, 2 * d});
       }
       if (total_rows > 2048) {
         b->submit();
@@ -421,13 +417,14 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       }
     }
 
-    auto run_mlp = [&](const Branch& br, vk::BufferBinding m_buf, vk::BufferBinding x, int rows) {
+    auto run_mlp = [&](const Branch& br, vk::BufferBinding m_buf, vk::BufferBinding x, vk::BufferBinding attn_res,
+                       int rows) {
       auto msc = arena.scope();
       const vk::BufferBinding u = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
       const vk::BufferBinding h1 = arena.alloc(std::size_t(rows) * mlp_h * sizeof(BF16));
       const vk::BufferBinding h_out = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-      ops.record_rmsnorm_bf16_slice(*b, x, &ones_b, &m_buf, &m_buf, nullptr, nullptr, u,
-                                    {rows, d, cfg_.norm_eps, 0, 0, 3 * d, 4 * d, 0, true});
+      ops.record_rmsnorm_bf16_slice(*b, x, &ones_b, &m_buf, &m_buf, &attn_res, &m_buf, u,
+                                    {rows, d, cfg_.norm_eps, 0, 0, 3 * d, 4 * d, 2 * d, true, true, false, false});
       b->barrier();
       br.fc1.record(*b, ops, u, h1, rows, &arena);
       if (cfg_.mlp_kind == MlpKind::swiglu) {
@@ -448,9 +445,10 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       b->barrier();
     };
 
-    run_mlp(bv, mv, vid, vid_rows);
-    if (!is_final) run_mlp(bt, mt, txt, txt_rows);
-    b->submit();
+    run_mlp(bv, mv, vid, vn, vid_rows);
+    if (!is_final) run_mlp(bt, mt, txt, tn, txt_rows);
+    if (total_rows > 1024) b->submit();
+    else b->submit_async();
   }
 
   {

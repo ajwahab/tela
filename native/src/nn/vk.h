@@ -13,7 +13,7 @@
 
 namespace tela::vk_nn {
 
-enum class WeightFormat : std::uint8_t { bf16, int8, int4, nvfp4, w4a4 };
+enum class WeightFormat : std::uint8_t { bf16, int8, int4, nvfp4, w4a4, w4a8 };
 
 vk::Buffer upload_bf16(vk::Context& ctx, const Safetensors& st, std::string_view key);
 vk::Buffer maybe_upload_bf16(vk::Context& ctx, const Safetensors& st, std::string_view key);
@@ -63,6 +63,8 @@ struct Linear {
   float global_scale = 1.0f;
   vk::Buffer weight{};
   vk::Buffer scale{};
+  vk::Buffer scale_rel{};
+  vk::Buffer codebook{};
   vk::Buffer bias{};
   std::vector<vk_lora::GpuBranch> lora_branches;
 
@@ -81,6 +83,9 @@ struct Linear {
   static Linear load_nvfp4(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
                            std::string_view block_scale_key, float global_scale, std::string_view bias_key = {},
                            const vk_lora::Stack* lora = nullptr);
+  static Linear load_w4a8(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
+                          std::string_view s_rel_key, std::string_view s_channel_key, std::string_view codebook_key,
+                          int group_size, std::string_view bias_key = {}, const vk_lora::Stack* lora = nullptr);
   static Linear load_auto(vk::Context& ctx, const Safetensors& st, std::string_view prefix, WeightFormat fmt,
                           int group_size = 32, float global_scale = 1.0f, const vk_lora::Stack* lora = nullptr);
 

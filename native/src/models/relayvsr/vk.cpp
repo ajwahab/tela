@@ -331,7 +331,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       b.barrier();
       ops.record_add_bf16(b, hidden, lq_h, std::size_t(rows) * d);
     }
-    b.submit();
+    b.submit_async();
   }
 
   for (int i = 0; i < cfg_.depth; ++i) {
@@ -408,7 +408,8 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     blk.ffn2.record(*b, ops, fm, po, rows, &arena);
     b->barrier();
     ops.record_gated_add_bf16_slice(*b, hidden, po, mod6, {rows, d, false, true, 0, 0, 5 * d});
-    b->submit();
+    if (rows > 1024) b->submit();
+    else b->submit_async();
   }
 
   {

@@ -3,14 +3,17 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Cooperative-matrix FlashAttention-2 for head_dim == 256 (BR=16, BC=32, 4 D-quarters of 64 cols).
+// Cooperative-matrix FlashAttention-2 for head_dim == 256 (BR=16, BC=32, 4 D-quarters of 64 cols,
+// 128-bit uvec4 loads, 128-thread parallel softmax, subgroup-reduced overflow checks).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer BufQ { uint q_words[]; };
-layout(set = 0, binding = 1, std430) readonly buffer BufK { uint k_words[]; };
-layout(set = 0, binding = 2, std430) readonly buffer BufV { uint v_words[]; };
-layout(set = 0, binding = 3, std430) writeonly buffer BufO { uint o_words[]; };
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { uvec4 q_v4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufK { uvec4 k_v4[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { uvec4 v_v4[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { uvec4 o_v4[]; };
 
 layout(push_constant) uniform Push {
   uint q_len;
@@ -51,10 +54,10 @@ const uint BC = 32u;
 const uint SK = 264u;
 const float LOG2E = 1.4426950408889634;
 
-shared float16_t sm_kv[BC * SK];    // 16,896 B (K or V tile)
-shared float sm_s[4][16u * BC];     // 8,192 B (per-quarter score/pv scratch)
-shared float16_t sm_p[16u * BC];    // 1,024 B
-shared float sm_o[4][16u * 64u];    // 16,384 B (4 quarters x 16x64 FP32 accum)
+shared float16_t sm_kv[BC * SK];
+shared float sm_s[4][16u * BC];
+shared float16_t sm_p[16u * BC];
+shared float sm_o[4][16u * 64u];
 shared float sm_m[16];
 shared float sm_l[16];
 shared float sm_alpha[16];
@@ -77,9 +80,9 @@ void main() {
   uint kh = qh / group_size;
   float scale_log2 = pc.scale * LOG2E;
 
-  const uint half_words = 128u; // head_dim == 256
-  uint seg_q_base = seg * pc.q_len * pc.q_heads * half_words;
-  uint seg_kv_base = seg * pc.kv_len * pc.kv_heads * half_words;
+  const uint v4_per_head = 32u; // head_dim == 256 -> 32 uvec4
+  uint seg_q_base = seg * pc.q_len * pc.q_heads * v4_per_head;
+  uint seg_kv_base = seg * pc.kv_len * pc.kv_heads * v4_per_head;
 
   uint last_q = min(pc.q_len - 1u, q_block + BR - 1u);
   uint kv_diag_off = (pc.kv_len >= pc.q_len) ? (pc.kv_len - pc.q_len) : 0u;
@@ -88,22 +91,32 @@ void main() {
   if (tid == 0u) { sm_max_q = 0u; sm_max_k = 0u; sm_max_v = 0u; }
   barrier();
 
-  // Stage Q[0..15, 0..255] into sm_kv.
-  for (uint idx = tid; idx < 16u * 128u; idx += 128u) {
-    uint r = idx >> 7u;
-    uint p = idx & 127u;
+  uint loc_mq = 0u;
+  for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+    uint r = idx >> 5u;
+    uint p = idx & 31u;
     uint qi = q_block + r;
-    float fq0 = 0.0, fq1 = 0.0;
+    uint dst = r * SK + p * 8u;
     if (qi < pc.q_len) {
-      uint w = q_words[seg_q_base + (qi * pc.q_heads + qh) * half_words + p];
-      fq0 = lo_bf16(w);
-      fq1 = hi_bf16(w);
-      uint qu = floatBitsToUint(max(abs(fq0), abs(fq1)));
-      if (qu > 0x47000000u && qu < 0x7F800000u) atomicMax(sm_max_q, qu);
+      uvec4 w = q_v4[seg_q_base + (qi * pc.q_heads + qh) * v4_per_head + p];
+      float f0 = lo_bf16(w.x), f1 = hi_bf16(w.x);
+      float f2 = lo_bf16(w.y), f3 = hi_bf16(w.y);
+      float f4 = lo_bf16(w.z), f5 = hi_bf16(w.z);
+      float f6 = lo_bf16(w.w), f7 = hi_bf16(w.w);
+      float am = max(max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3))),
+                     max(max(abs(f4), abs(f5)), max(abs(f6), abs(f7))));
+      uint qu = floatBitsToUint(am);
+      if (qu > 0x47000000u && qu < 0x7F800000u) loc_mq = max(loc_mq, qu);
+      sm_kv[dst + 0u] = float16_t(f0); sm_kv[dst + 1u] = float16_t(f1);
+      sm_kv[dst + 2u] = float16_t(f2); sm_kv[dst + 3u] = float16_t(f3);
+      sm_kv[dst + 4u] = float16_t(f4); sm_kv[dst + 5u] = float16_t(f5);
+      sm_kv[dst + 6u] = float16_t(f6); sm_kv[dst + 7u] = float16_t(f7);
+    } else {
+      for (uint j = 0u; j < 8u; ++j) sm_kv[dst + j] = float16_t(0.0);
     }
-    sm_kv[r * SK + p * 2u] = float16_t(fq0);
-    sm_kv[r * SK + p * 2u + 1u] = float16_t(fq1);
   }
+  uint sg_mq = subgroupMax(loc_mq);
+  if (sg_mq != 0u && subgroupElect()) atomicMax(sm_max_q, sg_mq);
   if (tid < 16u) {
     sm_m[tid] = -1e30;
     sm_l[tid] = 0.0;
@@ -117,25 +130,28 @@ void main() {
   uint qu_tile = sm_max_q;
   if (qu_tile != 0u) {
     float inv_sq = pow2_inv_from_bits(qu_tile);
-    for (uint idx = tid; idx < 16u * 128u; idx += 128u) {
-      uint r = idx >> 7u;
-      uint p = idx & 127u;
+    for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+      uint r = idx >> 5u;
+      uint p = idx & 31u;
       uint qi = q_block + r;
       if (qi < pc.q_len) {
-        uint w = q_words[seg_q_base + (qi * pc.q_heads + qh) * half_words + p];
-        sm_kv[r * SK + p * 2u] = float16_t(lo_bf16(w) * inv_sq);
-        sm_kv[r * SK + p * 2u + 1u] = float16_t(hi_bf16(w) * inv_sq);
+        uint dst = r * SK + p * 8u;
+        uvec4 w = q_v4[seg_q_base + (qi * pc.q_heads + qh) * v4_per_head + p];
+        sm_kv[dst + 0u] = float16_t(lo_bf16(w.x) * inv_sq); sm_kv[dst + 1u] = float16_t(hi_bf16(w.x) * inv_sq);
+        sm_kv[dst + 2u] = float16_t(lo_bf16(w.y) * inv_sq); sm_kv[dst + 3u] = float16_t(hi_bf16(w.y) * inv_sq);
+        sm_kv[dst + 4u] = float16_t(lo_bf16(w.z) * inv_sq); sm_kv[dst + 5u] = float16_t(hi_bf16(w.z) * inv_sq);
+        sm_kv[dst + 6u] = float16_t(lo_bf16(w.w) * inv_sq); sm_kv[dst + 7u] = float16_t(hi_bf16(w.w) * inv_sq);
       }
     }
     barrier();
   }
   float sq = pow2_scale_from_bits(qu_tile);
 
-  // Wave32/wave16: 4 subgroups own 1 quarter each (q0..q3). Wave64: 2 subgroups own 2 quarters each (q0..q7).
   bool split2 = (n_sg == 2u);
   bool active_sg = split2 ? (sg < 2u) : (sg < 4u);
   uint c_off0 = split2 ? (sg * 128u) : (sg * 64u);
-  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1, q2, q3, q4, q5, q6, q7;
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1, q2, q3;
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q4, q5, q6, q7;
   if (active_sg) {
     coopMatLoad(q0, sm_kv, c_off0 + 0u, SK, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(q1, sm_kv, c_off0 + 16u, SK, gl_CooperativeMatrixLayoutRowMajor);
@@ -154,32 +170,46 @@ void main() {
     uint valid_k = min(BC, wg_kv_limit - k_start);
 
     if (tid == 0u) sm_max_v = 0u;
-    for (uint idx = tid; idx < BC * 128u; idx += 128u) {
-      uint tk = idx >> 7u;
-      uint p = idx & 127u;
-      float fk0 = 0.0, fk1 = 0.0;
+    uint loc_mk = 0u;
+    for (uint idx = tid; idx < BC * 32u; idx += 128u) {
+      uint tk = idx >> 5u;
+      uint p = idx & 31u;
+      uint dst = tk * SK + p * 8u;
       if (tk < valid_k) {
-        uint kw = k_words[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p];
-        fk0 = lo_bf16(kw);
-        fk1 = hi_bf16(kw);
-        uint ku = floatBitsToUint(max(abs(fk0), abs(fk1)));
-        if (ku > 0x47000000u && ku < 0x7F800000u) atomicMax(sm_max_k, ku);
+        uvec4 kw = k_v4[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * v4_per_head + p];
+        float f0 = lo_bf16(kw.x), f1 = hi_bf16(kw.x);
+        float f2 = lo_bf16(kw.y), f3 = hi_bf16(kw.y);
+        float f4 = lo_bf16(kw.z), f5 = hi_bf16(kw.z);
+        float f6 = lo_bf16(kw.w), f7 = hi_bf16(kw.w);
+        float am = max(max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3))),
+                       max(max(abs(f4), abs(f5)), max(abs(f6), abs(f7))));
+        uint ku = floatBitsToUint(am);
+        if (ku > 0x47000000u && ku < 0x7F800000u) loc_mk = max(loc_mk, ku);
+        sm_kv[dst + 0u] = float16_t(f0); sm_kv[dst + 1u] = float16_t(f1);
+        sm_kv[dst + 2u] = float16_t(f2); sm_kv[dst + 3u] = float16_t(f3);
+        sm_kv[dst + 4u] = float16_t(f4); sm_kv[dst + 5u] = float16_t(f5);
+        sm_kv[dst + 6u] = float16_t(f6); sm_kv[dst + 7u] = float16_t(f7);
+      } else {
+        for (uint j = 0u; j < 8u; ++j) sm_kv[dst + j] = float16_t(0.0);
       }
-      sm_kv[tk * SK + p * 2u] = float16_t(fk0);
-      sm_kv[tk * SK + p * 2u + 1u] = float16_t(fk1);
     }
+    uint sg_mk = subgroupMax(loc_mk);
+    if (sg_mk != 0u && subgroupElect()) atomicMax(sm_max_k, sg_mk);
     barrier();
 
     uint ku_tile = sm_max_k;
     if (ku_tile != 0u) {
       float inv_sk = pow2_inv_from_bits(ku_tile);
-      for (uint idx = tid; idx < BC * 128u; idx += 128u) {
-        uint tk = idx >> 7u;
-        uint p = idx & 127u;
+      for (uint idx = tid; idx < BC * 32u; idx += 128u) {
+        uint tk = idx >> 5u;
+        uint p = idx & 31u;
         if (tk < valid_k) {
-          uint kw = k_words[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p];
-          sm_kv[tk * SK + p * 2u] = float16_t(lo_bf16(kw) * inv_sk);
-          sm_kv[tk * SK + p * 2u + 1u] = float16_t(hi_bf16(kw) * inv_sk);
+          uint dst = tk * SK + p * 8u;
+          uvec4 kw = k_v4[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * v4_per_head + p];
+          sm_kv[dst + 0u] = float16_t(lo_bf16(kw.x) * inv_sk); sm_kv[dst + 1u] = float16_t(hi_bf16(kw.x) * inv_sk);
+          sm_kv[dst + 2u] = float16_t(lo_bf16(kw.y) * inv_sk); sm_kv[dst + 3u] = float16_t(hi_bf16(kw.y) * inv_sk);
+          sm_kv[dst + 4u] = float16_t(lo_bf16(kw.z) * inv_sk); sm_kv[dst + 5u] = float16_t(hi_bf16(kw.z) * inv_sk);
+          sm_kv[dst + 6u] = float16_t(lo_bf16(kw.w) * inv_sk); sm_kv[dst + 7u] = float16_t(hi_bf16(kw.w) * inv_sk);
         }
       }
       barrier();
@@ -232,23 +262,87 @@ void main() {
     }
     barrier();
 
+    // Load V tile AND run 128-thread parallel softmax (8 lanes per row using subgroupShuffleXor(1/2/4)).
     if (tid == 0u) sm_max_k = 0u;
-    for (uint idx = tid; idx < BC * 128u; idx += 128u) {
-      uint tk = idx >> 7u;
-      uint p = idx & 127u;
-      float fv0 = 0.0, fv1 = 0.0;
+    uint loc_mv = 0u;
+    for (uint idx = tid; idx < BC * 32u; idx += 128u) {
+      uint tk = idx >> 5u;
+      uint p = idx & 31u;
+      uint dst = tk * SK + p * 8u;
       if (tk < valid_k) {
-        uint vw = v_words[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p];
-        fv0 = lo_bf16(vw);
-        fv1 = hi_bf16(vw);
-        uint vu = floatBitsToUint(max(abs(fv0), abs(fv1)));
-        if (vu > 0x47000000u && vu < 0x7F800000u) atomicMax(sm_max_v, vu);
+        uvec4 vw = v_v4[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * v4_per_head + p];
+        float f0 = lo_bf16(vw.x), f1 = hi_bf16(vw.x);
+        float f2 = lo_bf16(vw.y), f3 = hi_bf16(vw.y);
+        float f4 = lo_bf16(vw.z), f5 = hi_bf16(vw.z);
+        float f6 = lo_bf16(vw.w), f7 = hi_bf16(vw.w);
+        float am = max(max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3))),
+                       max(max(abs(f4), abs(f5)), max(abs(f6), abs(f7))));
+        uint vu = floatBitsToUint(am);
+        if (vu > 0x47000000u && vu < 0x7F800000u) loc_mv = max(loc_mv, vu);
+        sm_kv[dst + 0u] = float16_t(f0); sm_kv[dst + 1u] = float16_t(f1);
+        sm_kv[dst + 2u] = float16_t(f2); sm_kv[dst + 3u] = float16_t(f3);
+        sm_kv[dst + 4u] = float16_t(f4); sm_kv[dst + 5u] = float16_t(f5);
+        sm_kv[dst + 6u] = float16_t(f6); sm_kv[dst + 7u] = float16_t(f7);
+      } else {
+        for (uint j = 0u; j < 8u; ++j) sm_kv[dst + j] = float16_t(0.0);
       }
-      sm_kv[tk * SK + p * 2u] = float16_t(fv0);
-      sm_kv[tk * SK + p * 2u + 1u] = float16_t(fv1);
     }
+    uint sg_mv = subgroupMax(loc_mv);
+    if (sg_mv != 0u && subgroupElect()) atomicMax(sm_max_v, sg_mv);
 
-    if (tid < 16u) {
+    if (sg_sz >= 8u) {
+      uint r = tid >> 3u;
+      uint sub = tid & 7u;
+      uint c0 = sub * 4u;
+      uint qi = q_block + r;
+      uint kv_lim = (pc.causal != 0u) ? min(pc.kv_len, qi + kv_diag_off + 1u) : pc.kv_len;
+      uint row_valid = (qi < pc.q_len && kv_lim > k_start) ? min(valid_k, kv_lim - k_start) : 0u;
+      float sc_v[4];
+      float m_part = -1e30;
+      for (uint j = 0u; j < 4u; ++j) {
+        uint c = c0 + j;
+        if (c < row_valid) {
+          float sc = split2 ? (sm_s[0][r * BC + c] + sm_s[1][r * BC + c])
+                            : (sm_s[0][r * BC + c] + sm_s[1][r * BC + c] + sm_s[2][r * BC + c] + sm_s[3][r * BC + c]);
+          sc *= tile_scale_log2;
+          sc_v[j] = sc;
+          m_part = max(m_part, sc);
+        } else {
+          sc_v[j] = -1e30;
+        }
+      }
+      m_part = max(m_part, subgroupShuffleXor(m_part, 1u));
+      m_part = max(m_part, subgroupShuffleXor(m_part, 2u));
+      float m_tile = max(m_part, subgroupShuffleXor(m_part, 4u));
+      if (row_valid == 0u) {
+        if (sub == 0u) sm_alpha[r] = 1.0;
+        for (uint j = 0u; j < 4u; ++j) sm_p[r * BC + c0 + j] = float16_t(0.0);
+      } else {
+        float m_old = sm_m[r];
+        float l_old = sm_l[r];
+        float m_new = max(m_old, m_tile);
+        float alpha = (l_old == 0.0) ? 0.0 : exp2(m_old - m_new);
+        float l_part = 0.0;
+        for (uint j = 0u; j < 4u; ++j) {
+          uint c = c0 + j;
+          if (c < row_valid) {
+            float w = exp2(sc_v[j] - m_new);
+            sm_p[r * BC + c] = float16_t(w);
+            l_part += w;
+          } else {
+            sm_p[r * BC + c] = float16_t(0.0);
+          }
+        }
+        l_part += subgroupShuffleXor(l_part, 1u);
+        l_part += subgroupShuffleXor(l_part, 2u);
+        l_part += subgroupShuffleXor(l_part, 4u);
+        if (sub == 0u) {
+          sm_m[r] = m_new;
+          sm_l[r] = l_old * alpha + l_part;
+          sm_alpha[r] = alpha;
+        }
+      }
+    } else if (tid < 16u) {
       uint r = tid;
       uint qi = q_block + r;
       uint kv_lim = (pc.causal != 0u) ? min(pc.kv_len, qi + kv_diag_off + 1u) : pc.kv_len;
@@ -286,13 +380,16 @@ void main() {
     uint vu_tile = sm_max_v;
     if (vu_tile != 0u) {
       float inv_sv = pow2_inv_from_bits(vu_tile);
-      for (uint idx = tid; idx < BC * 128u; idx += 128u) {
-        uint tk = idx >> 7u;
-        uint p = idx & 127u;
+      for (uint idx = tid; idx < BC * 32u; idx += 128u) {
+        uint tk = idx >> 5u;
+        uint p = idx & 31u;
         if (tk < valid_k) {
-          uint vw = v_words[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p];
-          sm_kv[tk * SK + p * 2u] = float16_t(lo_bf16(vw) * inv_sv);
-          sm_kv[tk * SK + p * 2u + 1u] = float16_t(hi_bf16(vw) * inv_sv);
+          uint dst = tk * SK + p * 8u;
+          uvec4 vw = v_v4[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * v4_per_head + p];
+          sm_kv[dst + 0u] = float16_t(lo_bf16(vw.x) * inv_sv); sm_kv[dst + 1u] = float16_t(hi_bf16(vw.x) * inv_sv);
+          sm_kv[dst + 2u] = float16_t(lo_bf16(vw.y) * inv_sv); sm_kv[dst + 3u] = float16_t(hi_bf16(vw.y) * inv_sv);
+          sm_kv[dst + 4u] = float16_t(lo_bf16(vw.z) * inv_sv); sm_kv[dst + 5u] = float16_t(hi_bf16(vw.z) * inv_sv);
+          sm_kv[dst + 6u] = float16_t(lo_bf16(vw.w) * inv_sv); sm_kv[dst + 7u] = float16_t(hi_bf16(vw.w) * inv_sv);
         }
       }
       barrier();
@@ -329,18 +426,24 @@ void main() {
     barrier();
   }
 
-  for (uint idx = tid; idx < 16u * 128u; idx += 128u) {
-    uint r = idx >> 7u;
-    uint p = idx & 127u;
+  for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+    uint r = idx >> 5u;
+    uint p = idx & 31u;
     uint qi = q_block + r;
     if (qi < pc.q_len) {
       float inv_l = (sm_l[r] > 0.0) ? (1.0 / sm_l[r]) : 0.0;
-      uint o_slot = p >> 5u;
-      uint lp = p & 31u;
-      float o0 = sm_o[o_slot][r * 64u + lp * 2u] * inv_l;
-      float o1 = sm_o[o_slot][r * 64u + lp * 2u + 1u] * inv_l;
-      o_words[seg_q_base + (qi * pc.q_heads + qh) * half_words + p] =
-          f32_to_bf16_bits(o0) | (f32_to_bf16_bits(o1) << 16u);
+      uint o_slot = p >> 3u;
+      uint lp = (p & 7u) * 8u;
+      uvec4 out_v;
+      out_v.x = f32_to_bf16_bits(sm_o[o_slot][r * 64u + lp + 0u] * inv_l) |
+                (f32_to_bf16_bits(sm_o[o_slot][r * 64u + lp + 1u] * inv_l) << 16u);
+      out_v.y = f32_to_bf16_bits(sm_o[o_slot][r * 64u + lp + 2u] * inv_l) |
+                (f32_to_bf16_bits(sm_o[o_slot][r * 64u + lp + 3u] * inv_l) << 16u);
+      out_v.z = f32_to_bf16_bits(sm_o[o_slot][r * 64u + lp + 4u] * inv_l) |
+                (f32_to_bf16_bits(sm_o[o_slot][r * 64u + lp + 5u] * inv_l) << 16u);
+      out_v.w = f32_to_bf16_bits(sm_o[o_slot][r * 64u + lp + 6u] * inv_l) |
+                (f32_to_bf16_bits(sm_o[o_slot][r * 64u + lp + 7u] * inv_l) << 16u);
+      o_v4[seg_q_base + (qi * pc.q_heads + qh) * v4_per_head + p] = out_v;
     }
   }
 }

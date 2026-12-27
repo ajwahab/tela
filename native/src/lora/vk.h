@@ -36,6 +36,7 @@ struct GpuBranch {
   int out_features = 0;
   int in_features = 0;
   int rank = 0;
+  float scale = 1.0f;
   vk::Buffer down{};
   vk::Buffer up{};
   vk::Buffer scale_vec{};

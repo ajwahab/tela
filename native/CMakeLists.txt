@@ -228,6 +228,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   find_package(Vulkan REQUIRED)
   find_program(TELA_GLSLC NAMES glslc)
   find_program(TELA_GLSLANG NAMES glslangValidator)
+  find_program(TELA_SPIRV_OPT NAMES spirv-opt)
   find_program(TELA_SPIRV_VAL NAMES spirv-val)
   if(NOT TELA_GLSLC AND NOT TELA_GLSLANG)
     message(FATAL_ERROR "TELA_BACKEND=vulkan requires glslc or glslangValidator to compile compute shaders")
@@ -241,6 +242,8 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     gemm_int4
     gemm_nvfp4
     gemm_fp16
+    gemm_skinny
+    quant_act_i8
     rmsnorm_bf16
     layernorm_bf16
     rmsnorm_heads_bf16
@@ -257,6 +260,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     hadamard_smooth_bf16
     convrot256_bf16
     gemm_w4a4_bf16
+    gemm_w4a8_bf16
     attn_bf16
     spark_k_means
     attn_spark_bf16
@@ -279,10 +283,14 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     set(_comp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_sh}.comp")
     set(_spv "${_vk_gen_dir}/${_sh}.spv")
     set(_hdr "${_vk_gen_dir}/vk_${_sh}_spv.h")
+    set(_opt_cmd "")
     if(TELA_GLSLC)
       set(_compile_cmd ${TELA_GLSLC} --target-env=vulkan1.2 -O -o "${_spv}" "${_comp}")
     else()
       set(_compile_cmd ${TELA_GLSLANG} -V --target-env vulkan1.2 -o "${_spv}" "${_comp}")
+      if(TELA_SPIRV_OPT)
+        set(_opt_cmd COMMAND ${TELA_SPIRV_OPT} -O "${_spv}" -o "${_spv}")
+      endif()
     endif()
     set(_val_cmd "")
     if(TELA_SPIRV_VAL)
@@ -291,6 +299,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     add_custom_command(
       OUTPUT "${_hdr}"
       COMMAND ${_compile_cmd}
+      ${_opt_cmd}
       ${_val_cmd}
       COMMAND ${CMAKE_COMMAND} -DIN=${_spv} -DOUT=${_hdr} -DNAME=${_sh} -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
       DEPENDS "${_comp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
@@ -316,10 +325,14 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     endif()
     if(_coop_rc EQUAL 0)
       set(_vk_coop_enabled ON)
+      set(_coop_opt "")
       if(TELA_GLSLC)
         set(_coop_cmd ${TELA_GLSLC} --target-env=vulkan1.3 -O -o "${_vk_coop_spv}" "${_vk_coop_comp}")
       else()
         set(_coop_cmd ${TELA_GLSLANG} -V --target-env vulkan1.3 -o "${_vk_coop_spv}" "${_vk_coop_comp}")
+        if(TELA_SPIRV_OPT)
+          set(_coop_opt COMMAND ${TELA_SPIRV_OPT} -O "${_vk_coop_spv}" -o "${_vk_coop_spv}")
+        endif()
       endif()
       set(_coop_val "")
       if(TELA_SPIRV_VAL)
@@ -328,6 +341,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
       add_custom_command(
         OUTPUT "${_vk_coop_hdr}"
         COMMAND ${_coop_cmd}
+        ${_coop_opt}
         ${_coop_val}
         COMMAND ${CMAKE_COMMAND} -DIN=${_vk_coop_spv} -DOUT=${_vk_coop_hdr} -DNAME=gemm_fp16_coop -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
         DEPENDS "${_vk_coop_comp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
@@ -335,14 +349,18 @@ if(_tela_backend_resolved STREQUAL "vulkan")
         VERBATIM
       )
       list(APPEND _vk_shader_headers "${_vk_coop_hdr}")
-      foreach(_csh IN ITEMS gemm_bf16_coop gemm_w8a16_coop gemm_w4a16_coop gemm_nvfp4_coop gemm_w4a4_coop attn_bf16_coop attn_bf16_coop_d128 attn_bf16_coop_d256 attn_spark_coop_d128 conv2d_bf16_coop conv3d_bf16_coop)
+      foreach(_csh IN ITEMS gemm_bf16_coop gemm_w8a16_coop gemm_w4a16_coop gemm_nvfp4_coop gemm_w4a4_coop attn_bf16_coop attn_bf16_coop_d128 attn_bf16_coop_d256 attn_spark_coop_d128 conv1d_bf16_coop conv2d_bf16_coop conv3d_bf16_coop)
         set(_ccomp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_csh}.comp")
         set(_cspv "${_vk_gen_dir}/${_csh}.spv")
         set(_chdr "${_vk_gen_dir}/vk_${_csh}_spv.h")
+        set(_copt "")
         if(TELA_GLSLC)
           set(_ccmd ${TELA_GLSLC} --target-env=vulkan1.3 -O -o "${_cspv}" "${_ccomp}")
         else()
           set(_ccmd ${TELA_GLSLANG} -V --target-env vulkan1.3 -o "${_cspv}" "${_ccomp}")
+          if(TELA_SPIRV_OPT)
+            set(_copt COMMAND ${TELA_SPIRV_OPT} -O "${_cspv}" -o "${_cspv}")
+          endif()
         endif()
         set(_cval "")
         if(TELA_SPIRV_VAL)
@@ -351,6 +369,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
         add_custom_command(
           OUTPUT "${_chdr}"
           COMMAND ${_ccmd}
+          ${_copt}
           ${_cval}
           COMMAND ${CMAKE_COMMAND} -DIN=${_cspv} -DOUT=${_chdr} -DNAME=${_csh} -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
           DEPENDS "${_ccomp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
@@ -366,7 +385,6 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   set(_vk_coop_i8_enabled OFF)
   set(_vk_coop_i8_comp "${PROJECT_SOURCE_DIR}/src/kernels/vk/gemm_int8_coop.comp")
   set(_vk_coop_i8_spv "${_vk_gen_dir}/gemm_int8_coop.spv")
-  set(_vk_coop_i8_hdr "${_vk_gen_dir}/vk_gemm_int8_coop_spv.h")
   if(EXISTS "${_vk_coop_i8_comp}")
     if(TELA_GLSLC)
       execute_process(
@@ -379,25 +397,35 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     endif()
     if(_coop_i8_rc EQUAL 0)
       set(_vk_coop_i8_enabled ON)
-      if(TELA_GLSLC)
-        set(_coop_i8_cmd ${TELA_GLSLC} --target-env=vulkan1.3 -O -o "${_vk_coop_i8_spv}" "${_vk_coop_i8_comp}")
-      else()
-        set(_coop_i8_cmd ${TELA_GLSLANG} -V --target-env vulkan1.3 -o "${_vk_coop_i8_spv}" "${_vk_coop_i8_comp}")
-      endif()
-      set(_coop_i8_val "")
-      if(TELA_SPIRV_VAL)
-        set(_coop_i8_val COMMAND ${TELA_SPIRV_VAL} --target-env vulkan1.3 "${_vk_coop_i8_spv}")
-      endif()
-      add_custom_command(
-        OUTPUT "${_vk_coop_i8_hdr}"
-        COMMAND ${_coop_i8_cmd}
-        ${_coop_i8_val}
-        COMMAND ${CMAKE_COMMAND} -DIN=${_vk_coop_i8_spv} -DOUT=${_vk_coop_i8_hdr} -DNAME=gemm_int8_coop -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
-        DEPENDS "${_vk_coop_i8_comp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
-        COMMENT "Compiling Vulkan cooperative matrix INT8 shader gemm_int8_coop.comp -> SPIR-V"
-        VERBATIM
-      )
-      list(APPEND _vk_shader_headers "${_vk_coop_i8_hdr}")
+      foreach(_i8sh IN ITEMS gemm_int8_coop gemm_w8a8_coop gemm_w4a8_coop)
+        set(_i8comp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_i8sh}.comp")
+        set(_i8spv "${_vk_gen_dir}/${_i8sh}.spv")
+        set(_i8hdr "${_vk_gen_dir}/vk_${_i8sh}_spv.h")
+        set(_i8opt "")
+        if(TELA_GLSLC)
+          set(_i8cmd ${TELA_GLSLC} --target-env=vulkan1.3 -O -o "${_i8spv}" "${_i8comp}")
+        else()
+          set(_i8cmd ${TELA_GLSLANG} -V --target-env vulkan1.3 -o "${_i8spv}" "${_i8comp}")
+          if(TELA_SPIRV_OPT)
+            set(_i8opt COMMAND ${TELA_SPIRV_OPT} -O "${_i8spv}" -o "${_i8spv}")
+          endif()
+        endif()
+        set(_i8val "")
+        if(TELA_SPIRV_VAL)
+          set(_i8val COMMAND ${TELA_SPIRV_VAL} --target-env vulkan1.3 "${_i8spv}")
+        endif()
+        add_custom_command(
+          OUTPUT "${_i8hdr}"
+          COMMAND ${_i8cmd}
+          ${_i8opt}
+          ${_i8val}
+          COMMAND ${CMAKE_COMMAND} -DIN=${_i8spv} -DOUT=${_i8hdr} -DNAME=${_i8sh} -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+          DEPENDS "${_i8comp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+          COMMENT "Compiling Vulkan cooperative matrix INT8 shader ${_i8sh}.comp -> SPIR-V"
+          VERBATIM
+        )
+        list(APPEND _vk_shader_headers "${_i8hdr}")
+      endforeach()
     endif()
   endif()
   message(STATUS "tela vulkan cooperative matrix INT8 shader: ${_vk_coop_i8_enabled}")

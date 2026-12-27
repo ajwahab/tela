@@ -203,13 +203,11 @@ std::vector<GpuBranch> Stack::upload_branches(vk::Context& ctx, std::string_view
     br.out_features = out_features;
     br.in_features = in_features;
     br.rank = p.rank;
+    br.scale = p.scale;
     br.down = vk::Buffer(ctx, p.down.size() * sizeof(BF16), vk::MemoryUsage::device_local);
     br.down.upload(ctx, p.down.data(), p.down.size() * sizeof(BF16));
     br.up = vk::Buffer(ctx, p.up.size() * sizeof(BF16), vk::MemoryUsage::device_local);
     br.up.upload(ctx, p.up.data(), p.up.size() * sizeof(BF16));
-    const std::vector<float> svec(static_cast<std::size_t>(out_features), p.scale);
-    br.scale_vec = vk::Buffer(ctx, svec.size() * sizeof(float), vk::MemoryUsage::device_local);
-    br.scale_vec.upload(ctx, svec.data(), svec.size() * sizeof(float));
     out.push_back(std::move(br));
   }
   return out;
@@ -219,8 +217,7 @@ std::size_t branches_scratch_bytes(const std::vector<GpuBranch>& branches, int r
   std::size_t need = 0;
   for (const GpuBranch& br : branches) {
     const std::size_t mid = round_up(std::size_t(rows) * std::size_t(br.rank) * sizeof(BF16), align_bytes);
-    const std::size_t dlt = round_up(std::size_t(rows) * std::size_t(br.out_features) * sizeof(BF16), align_bytes);
-    need = std::max(need, mid + dlt);
+    need = std::max(need, mid);
   }
   return need;
 }
@@ -231,13 +228,10 @@ void record_branches(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, c
   for (const GpuBranch& br : branches) {
     auto sc = arena.scope();
     const vk::BufferBinding mid = arena.alloc(std::size_t(rows) * std::size_t(br.rank) * sizeof(BF16));
-    const vk::BufferBinding dlt = arena.alloc(std::size_t(rows) * std::size_t(br.out_features) * sizeof(BF16));
     batch.barrier();
     ops.record_gemm_bf16(batch, x, vk_ops::whole(br.down), nullptr, mid, rows, br.rank, br.in_features);
     batch.barrier();
-    ops.record_gemm_bf16(batch, mid, vk_ops::whole(br.up), nullptr, dlt, rows, br.out_features, br.rank);
-    batch.barrier();
-    ops.record_gated_add_bf16(batch, y, dlt, vk_ops::whole(br.scale_vec), rows, br.out_features, false);
+    ops.record_gemm_bf16_add(batch, mid, vk_ops::whole(br.up), y, rows, br.out_features, br.rank, br.scale);
     batch.barrier();
   }
 }

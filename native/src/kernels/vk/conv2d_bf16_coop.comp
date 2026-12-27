@@ -3,6 +3,7 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -72,16 +73,17 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
   subgroupBarrier();
   uint lane = gl_SubgroupInvocationID;
   uint sg_sz = gl_SubgroupSize;
+  // Adjacent lanes walk contiguous gm (spatial rem) for coalesced NCHW stores.
   for (uint idx = lane; idx < 256u; idx += sg_sz) {
-    uint r = idx >> 4u;
-    uint c = idx & 15u;
+    uint c = idx >> 4u;
+    uint r = idx & 15u;
     uint gm = base_m + r;
     uint gn = base_n + c;
     if (gm < M && gn < N) {
       uint f = gm / out_hw;
       uint rem = gm - f * out_hw;
       uint oidx = (f * N + gn) * out_hw + rem;
-      float v = sm_c[sg_slot][idx];
+      float v = sm_c[sg_slot][r * 16u + c];
       if ((pc.flags & 1u) != 0u) v += read_bf16_b(gn);
       if ((pc.flags & 8u) != 0u) v += out_vals[oidx];
       if ((pc.flags & 2u) != 0u) v = v / (1.0 + exp(-v));
@@ -159,6 +161,8 @@ void main() {
       }
       barrier();
 
+      uint loc_ov_a = 0u;
+      uint loc_mb = 0u;
       for (uint idx = tid; idx < 64u * 32u; idx += 128u) {
         uint r = idx >> 5u;
         uint c = idx & 31u;
@@ -173,7 +177,7 @@ void main() {
             uint au = floatBitsToUint(abs(av));
             if (au > 0x47000000u && au < 0x7F800000u) {
               atomicMax(sm_max_a[r >> 4u], au);
-              atomicOr(sm_any_ov, 1u);
+              loc_ov_a = 1u;
             }
           }
         }
@@ -182,11 +186,14 @@ void main() {
         uint gn = tile_n + r;
         float bv = (gn < N && kk < K) ? read_bf16_w(gn * K + kk) : 0.0;
         uint bu = floatBitsToUint(abs(bv));
-        if (bu > 0x47000000u && bu < 0x7F800000u) {
-          atomicMax(sm_max_b, bu);
-          atomicOr(sm_any_ov, 1u);
-        }
+        if (bu > 0x47000000u && bu < 0x7F800000u) loc_mb = max(loc_mb, bu);
         sm_b[r * SB + c] = float16_t(bv);
+      }
+      uint sg_ov_a = subgroupMax(loc_ov_a);
+      uint sg_mb = subgroupMax(loc_mb);
+      if (subgroupElect()) {
+        if (sg_mb != 0u) atomicMax(sm_max_b, sg_mb);
+        if (sg_ov_a != 0u || sg_mb != 0u) atomicOr(sm_any_ov, 1u);
       }
       barrier();
 
@@ -233,29 +240,21 @@ void main() {
         barrier();
 
         if (active_sg) {
-          float sa0 = pow2_scale_from_bits(sm_max_a[strip0]);
-          float sa1 = pow2_scale_from_bits(sm_max_a[strip1]);
           float sb = pow2_scale_from_bits(sm_max_b);
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> t00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> t01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> t10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> t11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+          float sa0 = pow2_scale_from_bits(sm_max_a[strip0]) * sb;
+          float sa1 = pow2_scale_from_bits(sm_max_a[strip1]) * sb;
           for (uint ks = 0u; ks < 32u; ks += 16u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
             coopMatLoad(a0, sm_a, (qm + 0u) * SA + ks, SA, gl_CooperativeMatrixLayoutRowMajor);
             coopMatLoad(a1, sm_a, (qm + 16u) * SA + ks, SA, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b0, sm_b, (qn + 0u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b1, sm_b, (qn + 16u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
-            t00 = coopMatMulAdd(a0, b0, t00);
-            t01 = coopMatMulAdd(a0, b1, t01);
-            t10 = coopMatMulAdd(a1, b0, t10);
-            t11 = coopMatMulAdd(a1, b1, t11);
+            coopMatLoad(b, sm_b, (qn + 0u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+            acc00 = acc00 + coopMatMulAdd(a0, b, coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0)) * sa0;
+            acc10 = acc10 + coopMatMulAdd(a1, b, coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0)) * sa1;
+            coopMatLoad(b, sm_b, (qn + 16u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+            acc01 = acc01 + coopMatMulAdd(a0, b, coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0)) * sa0;
+            acc11 = acc11 + coopMatMulAdd(a1, b, coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0)) * sa1;
           }
-          acc00 = acc00 + (t00 * sa0) * sb;
-          acc01 = acc01 + (t01 * sa0) * sb;
-          acc10 = acc10 + (t10 * sa1) * sb;
-          acc11 = acc11 + (t11 * sa1) * sb;
         }
         barrier();
         if (tid < 4u) sm_max_a[tid] = 0u;

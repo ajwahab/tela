@@ -229,8 +229,10 @@ void run_streamed_layer_common(vk::Context& ctx, vk_ops::Kernels& ops, const Con
     if (kv_cache) {
       const std::size_t dst_off = std::size_t(eff_pos) * kv_cache->row_bytes();
       const std::size_t total_kv_bytes = std::size_t(eff_pos + seq_len) * kv_cache->row_bytes();
-      batch.copy_buffer(k, {&kv_cache->k_buffer(layer_idx), dst_off, kv_bytes}, kv_bytes);
-      batch.copy_buffer(v, {&kv_cache->v_buffer(layer_idx), dst_off, kv_bytes}, kv_bytes);
+      batch.compute_to_transfer_barrier();
+      batch.copy_buffer_raw(k, {&kv_cache->k_buffer(layer_idx), dst_off, kv_bytes}, kv_bytes);
+      batch.copy_buffer_raw(v, {&kv_cache->v_buffer(layer_idx), dst_off, kv_bytes}, kv_bytes);
+      batch.transfer_to_compute_barrier();
       k_attn = {&kv_cache->k_buffer(layer_idx), 0, total_kv_bytes};
       v_attn = {&kv_cache->v_buffer(layer_idx), 0, total_kv_bytes};
       kv_len = eff_pos + seq_len;
@@ -241,29 +243,26 @@ void run_streamed_layer_common(vk::Context& ctx, vk_ops::Kernels& ops, const Con
     batch.barrier();
     rec_proj(batch, arena, blk.o_proj, attn_out, norm_out, rot_buf, q_dim, 1);
     batch.barrier();
-    ops.record_add_bf16(batch, vk_ops::whole(hidden_buf), norm_out,
-                        std::size_t(seq_len) * std::size_t(cfg.hidden));
-    batch.barrier();
   }
   {
     auto sc = arena.scope();
+    const vk::BufferBinding o_out = arena.alloc(h_bytes);
     const vk::BufferBinding norm_out = arena.alloc(h_bytes);
     const vk::BufferBinding rot_buf = need_rot ? arena.alloc(rot_bytes) : vk::BufferBinding{};
     const vk::BufferBinding gate_up = arena.alloc(gu_bytes);
     const vk::BufferBinding mid = arena.alloc(mid_bytes);
-    const vk::BufferBinding mlp_out = arena.alloc(h_bytes);
     const vk::BufferBinding n2w = vk_ops::whole(blk.norm2_w);
 
-    ops.record_rmsnorm_bf16(batch, vk_ops::whole(hidden_buf), &n2w, nullptr, nullptr, nullptr, nullptr, norm_out,
-                            seq_len, cfg.hidden, cfg.rms_eps);
+    ops.record_rmsnorm_bf16_slice(batch, vk_ops::whole(hidden_buf), &n2w, nullptr, nullptr, &o_out, nullptr, norm_out,
+                                  {seq_len, cfg.hidden, cfg.rms_eps, 0, 0, 0, 0, 0, false, true, true, false});
     batch.barrier();
     rec_proj(batch, arena, blk.gate_up_proj, norm_out, gate_up, rot_buf, cfg.hidden, 2);
     batch.barrier();
     ops.record_swiglu_bf16(batch, gate_up, mid, seq_len, cfg.intermediate);
     batch.barrier();
-    rec_proj(batch, arena, blk.down_proj, mid, mlp_out, rot_buf, cfg.intermediate, 3);
+    rec_proj(batch, arena, blk.down_proj, mid, o_out, rot_buf, cfg.intermediate, 3);
     batch.barrier();
-    ops.record_add_bf16(batch, vk_ops::whole(hidden_buf), mlp_out,
+    ops.record_add_bf16(batch, vk_ops::whole(hidden_buf), o_out,
                         std::size_t(seq_len) * std::size_t(cfg.hidden));
   }
   batch.submit();
@@ -287,14 +286,20 @@ void run_streamed_fused_layer(vk::Context& ctx, vk_ops::Kernels& ops, const Conf
       ctx, ops, cfg, blk, arena, hidden_buf, seq_len, base_pos, kv_cache, layer_idx, any_rot, rope_cs,
       [&](vk::Batch& b, vk::Arena&, const vk_nn::Linear& lin, vk::BufferBinding x, vk::BufferBinding y,
           vk::BufferBinding rot, int cols, int slot) {
-        vk::BufferBinding in = x;
         if (rots[std::size_t(slot)] && (cols % 256) == 0) {
+          if (lin.format == vk_nn::WeightFormat::int8 && lin.lora_branches.empty()) {
+            const vk::BufferBinding bb = vk_ops::whole(lin.bias);
+            ops.record_gemm_int8_convrot(b, x, vk_ops::whole(lin.weight), vk_ops::whole(lin.scale),
+                                         lin.has_bias() ? &bb : nullptr, y, seq_len, lin.out_features, cols);
+            return;
+          }
           const std::size_t bytes = std::size_t(seq_len) * std::size_t(cols) * sizeof(BF16);
           ops.record_convrot256_bf16(b, x, {rot.buffer, rot.offset, bytes}, seq_len, cols);
           b.barrier();
-          in = {rot.buffer, rot.offset, bytes};
+          lin.record(b, ops, {rot.buffer, rot.offset, bytes}, y, seq_len);
+          return;
         }
-        lin.record(b, ops, in, y, seq_len);
+        lin.record(b, ops, x, y, seq_len);
       });
 }
 
@@ -576,7 +581,7 @@ std::vector<VisionOutputs> run_vision_tower(vk::Context& ctx, vk_ops::Kernels& o
       patch_proj.record(b, ops, vk_ops::whole(d_patch), x, patches, &arena);
       b.barrier();
       ops.record_add_bf16(b, x, vk_ops::whole(d_pos), std::size_t(patches) * std::size_t(vh));
-      b.submit();
+      b.submit_async();
     }
 
     for (int bi = 0; bi < cfg.vision_blocks; ++bi) {
@@ -638,7 +643,7 @@ std::vector<VisionOutputs> run_vision_tower(vk::Context& ctx, vk_ops::Kernels& o
                             vk_ops::whole(outputs[si].deepstack[std::size_t(dk)]));
         }
       }
-      b.submit();
+      b.submit_async();
     }
 
     {
@@ -961,12 +966,14 @@ std::vector<BF16> Encoder::encode(vk::Context& ctx, vk_ops::Kernels& ops, std::s
       scratch = std::max(scratch, h_bytes + ctx.info().min_storage_buffer_align);
     }
     vk::Arena arena(ctx, scratch, vk::MemoryUsage::device_local);
+    const bool has_final = cfg_.has_final_norm && final_norm_.valid();
     for (int i = 0; i < static_cast<int>(blocks_.size()); ++i) {
       vk::Batch batch(ctx);
       blocks_[std::size_t(i)].record(batch, ops, arena, vk_ops::whole(hidden_buf), seq_len, base_pos, kv_cache, i);
-      batch.submit();
+      if (has_final || i + 1 < static_cast<int>(blocks_.size())) batch.submit_async();
+      else batch.submit();
     }
-    if (cfg_.has_final_norm && final_norm_.valid()) {
+    if (has_final) {
       vk::Batch batch(ctx);
       auto scope = arena.scope();
       const vk::BufferBinding norm_tmp = arena.alloc(h_bytes);
@@ -1172,14 +1179,24 @@ MultimodalOutput Encoder::encode_multimodal(vk::Context& ctx, vk_ops::Kernels& o
       scratch = std::max(scratch, h_bytes + ctx.info().min_storage_buffer_align);
     }
     vk::Arena arena(ctx, scratch, vk::MemoryUsage::device_local);
+    const bool has_final = cfg_.has_final_norm && final_norm_.valid();
     for (int i = 0; i < static_cast<int>(blocks_.size()); ++i) {
       vk::Batch batch(ctx);
       blocks_[std::size_t(i)].record(batch, ops, arena, vk_ops::whole(hidden_buf), seq_len, 0, nullptr, i, nullptr,
                                      &mrope_b);
-      batch.submit();
-      inject_deepstack(i);
+      if (i < cfg_.deepstack_count) {
+        batch.barrier();
+        for (std::size_t s = 0; s < spans.size(); ++s) {
+          const std::size_t off_b = std::size_t(spans[s].token_start) * std::size_t(cfg_.hidden) * sizeof(BF16);
+          const std::size_t elems = std::size_t(spans[s].merged_count) * std::size_t(cfg_.hidden);
+          ops.record_add_bf16(batch, {&hidden_buf, off_b, elems * sizeof(BF16)},
+                              vk_ops::whole(vis_outs[s].deepstack[std::size_t(i)]), elems);
+        }
+      }
+      if (has_final || i + 1 < static_cast<int>(blocks_.size())) batch.submit_async();
+      else batch.submit();
     }
-    if (cfg_.has_final_norm && final_norm_.valid()) {
+    if (has_final) {
       vk::Batch batch(ctx);
       auto scope = arena.scope();
       const vk::BufferBinding norm_tmp = arena.alloc(h_bytes);

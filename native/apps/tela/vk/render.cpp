@@ -369,6 +369,7 @@ std::string_view weight_format_label(vk_nn::WeightFormat fmt) noexcept {
     case vk_nn::WeightFormat::int4: return "int4";
     case vk_nn::WeightFormat::nvfp4: return "nvfp4";
     case vk_nn::WeightFormat::w4a4: return "w4a4";
+    case vk_nn::WeightFormat::w4a8: return "w4a8";
   }
   return "bf16";
 }
@@ -1820,9 +1821,10 @@ int run(const std::vector<std::string>& args) {
     }
 
     void on_h3_step(vk::Context& c, vk_ops::Kernels& k, int step, int total_steps, const float* denoised, int vt,
-                    int vh, int vw, double step_ms) {
+                    int vh, int vw, double step_ms, int packed_rows = 0) {
       if (!hud) return;
       base.dit_ms = (base.dit_ms < 0.0 ? 0.0 : base.dit_ms) + step_ms;
+      if (packed_rows > 0) base.packed_rows = packed_rows;
       tela_progress_event ev = base;
       ev.stage = TELA_STAGE_STEP_X0;
       ev.step = step;
@@ -2353,7 +2355,22 @@ int run(const std::vector<std::string>& args) {
     }
 
     const auto tr = std::chrono::steady_clock::now();
+    const int hud_l_text = (dit_cfg.text_dim > 0 && !txt_cond.empty())
+                               ? static_cast<int>(txt_cond.size()) / dit_cfg.text_dim
+                               : 0;
+    int hud_l_vref = 0;
+    for (const auto& vr : scfg.video_refs) hud_l_vref += vr.frames * (vr.h_lat / 2) * (vr.w_lat / 2);
+    int hud_l_aref = 0;
+    for (const auto& ar : scfg.audio_refs) hud_l_aref += dit_cfg.audio_streams * ar.steps;
+    const int hud_non_vid_rows = hud_l_text + hud_l_vref + hud_l_aref;
+    auto calc_h3_packed_rows = [&](int vt, int vh, int vw) -> int {
+      const int step_audio_t = (run_audio && audio_t > 0)
+                                   ? ((vt == h3_lat_t) ? audio_t : rh::h3_window_audio_ticks(vt))
+                                   : 0;
+      return hud_non_vid_rows + vt * (vh / 2) * (vw / 2) + dit_cfg.audio_streams * step_audio_t;
+    };
     if (preview_sess.hud) {
+      const int eff_lat_t = (win_t_cfg > 0 && h3_lat_t > win_t_cfg) ? win_t_cfg : h3_lat_t;
       preview_sess.base.width = lw * 16;
       preview_sess.base.height = lh * 16;
       preview_sess.base.frames = h3_vae_vk::VideoDecoder::output_frames(h3_lat_t);
@@ -2365,12 +2382,13 @@ int run(const std::vector<std::string>& args) {
       preview_sess.base.blocks = dit_cfg.layers;
       preview_sess.base.total_blocks = dit_cfg.layers;
       preview_sess.base.resident_blocks = dit_cfg.layers;
+      preview_sess.base.packed_rows = calc_h3_packed_rows(eff_lat_t, lh, lw);
       preview_sess.emit(TELA_STAGE_SAMPLE_START);
       scfg.on_block = [&](int step, int total_s, int blk, int blks) {
         preview_sess.on_h3_block(step, total_s, blk, blks);
       };
       scfg.on_step_x0 = [&](int step, int total_s, const float* den, int vt, int vh, int vw, double sms) {
-        preview_sess.on_h3_step(ctx, ops, step, total_s, den, vt, vh, vw, sms);
+        preview_sess.on_h3_step(ctx, ops, step, total_s, den, vt, vh, vw, sms, calc_h3_packed_rows(vt, vh, vw));
       };
     }
     if (win_t_cfg > 0 && h3_lat_t > win_t_cfg) {
