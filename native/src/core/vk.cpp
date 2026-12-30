@@ -505,6 +505,20 @@ Context::Context(int device_index, bool enable_validation) {
     if (enable_ssc && info_.min_subgroup_size <= 32u && info_.max_subgroup_size >= 32u && info_.subgroup_size > 32u) {
       info_.preferred_coop_subgroup_size = 32u;
     }
+    const bool guaranteed_wave32 =
+        (info_.preferred_coop_subgroup_size == 32u) ||
+        (info_.min_subgroup_size >= 32u && info_.subgroup_size == 32u);
+    constexpr std::uint32_t k_vendor_amd = 0x1002u;
+    bool reg_accum = enable_cm && info_.has_coop_mat_fp16 && guaranteed_wave32 && (info_.vendor_id == k_vendor_amd);
+    if (const char* ov = std::getenv("TELA_VK_ATTN_REG_ACCUM"); ov && *ov != '\0') {
+      const std::string_view sv(ov);
+      if (sv == "0" || sv == "false" || sv == "off" || sv == "no") {
+        reg_accum = false;
+      } else if (guaranteed_wave32) {
+        reg_accum = true;
+      }
+    }
+    info_.prefer_attn_reg_accum = reg_accum;
     if (enable_push_desc) {
       pfn_push_desc_ = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
           vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));

@@ -8,13 +8,24 @@
 
 // Pass 2 of 2-pass Spark attention for head_dim == 128 (BR=64 parallel top-k block routing + sorted
 // tile visit + 128-bit uvec4 loads + register-lean 4-subgroup WMMA FlashAttention-2).
+// Pass -DTELA_VK_ATTN_REG_ACCUM=1 for the wave32 per-lane VGPR accumulator variant (drops 32 KiB sm_o LDS).
+#ifndef TELA_VK_ATTN_REG_ACCUM
+#define TELA_VK_ATTN_REG_ACCUM 0
+#endif
+#if TELA_VK_ATTN_REG_ACCUM
+#extension GL_EXT_control_flow_attributes : require
+#endif
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { uvec4 q_v4[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufK { uvec4 k_v4[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufV { uvec4 v_v4[]; };
 layout(set = 0, binding = 3, std430) readonly buffer BufKMeans { uvec4 km_v4[]; };
+#if TELA_VK_ATTN_REG_ACCUM
+layout(set = 0, binding = 4, std430) writeonly buffer BufO { uint o_words[]; };
+#else
 layout(set = 0, binding = 4, std430) writeonly buffer BufO { uvec4 o_v4[]; };
+#endif
 
 layout(push_constant) uniform Push {
   uint q_len;
@@ -65,7 +76,9 @@ const float LOG2E = 1.4426950408889634;
 shared float16_t sm_kv[BC * SK];
 shared float sm_s[4][16u * SS];
 shared float16_t sm_p[4][16u * SP];
+#if !TELA_VK_ATTN_REG_ACCUM
 shared float sm_o[4][16u * 128u];
+#endif
 shared float sm_qmean[128];
 shared float sm_tile_score[MAX_TILES];
 shared uint sm_sel_packed[MAX_TILES / 2u];
@@ -112,17 +125,18 @@ void main() {
       s4 += lo_bf16(qw.z); s5 += hi_bf16(qw.z);
       s6 += lo_bf16(qw.w); s7 += hi_bf16(qw.w);
     }
-    // Stage 8 partial sums into sm_o[0][0..1023] (unused yet), then reduce across 8 groups.
-    uint base = r_grp * 128u + d_v4 * 8u;
-    sm_o[0][base + 0u] = s0; sm_o[0][base + 1u] = s1;
-    sm_o[0][base + 2u] = s2; sm_o[0][base + 3u] = s3;
-    sm_o[0][base + 4u] = s4; sm_o[0][base + 5u] = s5;
-    sm_o[0][base + 6u] = s6; sm_o[0][base + 7u] = s7;
+    // Stage 8 partial sums into sm_s[0..3][0..255] (unused yet), then reduce across 8 groups.
+    uint s_bank = r_grp >> 1u;
+    uint s_base = (r_grp & 1u) * 128u + d_v4 * 8u;
+    sm_s[s_bank][s_base + 0u] = s0; sm_s[s_bank][s_base + 1u] = s1;
+    sm_s[s_bank][s_base + 2u] = s2; sm_s[s_bank][s_base + 3u] = s3;
+    sm_s[s_bank][s_base + 4u] = s4; sm_s[s_bank][s_base + 5u] = s5;
+    sm_s[s_bank][s_base + 6u] = s6; sm_s[s_bank][s_base + 7u] = s7;
   }
   barrier();
   {
     float sum = 0.0;
-    for (uint g = 0u; g < 8u; ++g) sum += sm_o[0][g * 128u + tid];
+    for (uint g = 0u; g < 8u; ++g) sum += sm_s[g >> 1u][(g & 1u) * 128u + tid];
     sm_qmean[tid] = sum / float(max(1u, valid_q));
   }
   barrier();
@@ -212,6 +226,12 @@ void main() {
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1, q2, q3, q4, q5, q6, q7;
     float sq = 1.0;
+#if TELA_VK_ATTN_REG_ACCUM
+    // Four 32-column strips, eight pairs per lane in each strip. Keep indices
+    // constant after unrolling so the compiler scalarizes the array into VGPRs.
+    vec2 accum[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) accum[i] = vec2(0.0);
+#endif
 
     if (active_sg) {
       float q_lmax = 0.0;
@@ -268,7 +288,9 @@ void main() {
         }
         subgroupBarrier();
       }
+#if !TELA_VK_ATTN_REG_ACCUM
       for (uint idx = lane; idx < 16u * 128u; idx += sg_sz) sm_o[sg][idx] = 0.0;
+#endif
       for (uint r = lane; r < 16u; r += sg_sz) {
         sm_m[sg][r] = -1e30;
         sm_l[sg][r] = 0.0;
@@ -487,6 +509,9 @@ void main() {
           coopMatLoad(p0, sm_p[sg], 0u, SP, gl_CooperativeMatrixLayoutRowMajor);
           coopMatLoad(p1, sm_p[sg], 16u, SP, gl_CooperativeMatrixLayoutRowMajor);
 
+#if TELA_VK_ATTN_REG_ACCUM
+          [[unroll]]
+#endif
           for (uint dc = 0u; dc < 128u; dc += 32u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb0, vb1;
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> pv =
@@ -505,11 +530,22 @@ void main() {
             coopMatStore(pv, sm_s[sg], 16u, SS, gl_CooperativeMatrixLayoutRowMajor);
             subgroupBarrier();
 
+#if TELA_VK_ATTN_REG_ACCUM
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+              uint r = (lane >> 4u) + i * (sg_sz >> 4u);
+              if (r < 16u) {
+                uint a = r * SS + 2u * (lane & 15u);
+                uint j = (dc >> 2u) + i;
+                accum[j] = fma(accum[j], vec2(sm_alpha[sg][r]), vec2(sm_s[sg][a], sm_s[sg][a + 1u]) * sv);
+              }
+            }
+#else
             for (uint idx = lane; idx < 512u; idx += sg_sz) {
               uint r = idx >> 5u;
               uint c = idx & 31u;
               sm_o[sg][r * 128u + dc + c] = fma(sm_o[sg][r * 128u + dc + c], sm_alpha[sg][r], sm_s[sg][r * SS + c] * sv);
             }
+#endif
             subgroupBarrier();
           }
         }
@@ -518,6 +554,20 @@ void main() {
     }
 
     if (active_sg) {
+#if TELA_VK_ATTN_REG_ACCUM
+      [[unroll]] for (uint strip = 0u; strip < 4u; ++strip) {
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+          uint r = (lane >> 4u) + i * (sg_sz >> 4u);
+          uint qi = sg_q_base + r;
+          if (r < 16u && qi < pc.q_len) {
+            float inv_l = (sm_l[sg][r] > 0.0) ? (1.0 / sm_l[sg][r]) : 0.0;
+            vec2 o = accum[strip * 8u + i] * inv_l;
+            uint dst = (qi * pc.q_heads + qh) * 64u + strip * 16u + (lane & 15u);
+            o_words[dst] = f32_to_bf16_bits(o.x) | (f32_to_bf16_bits(o.y) << 16u);
+          }
+        }
+      }
+#else
       for (uint idx = lane; idx < 16u * 16u; idx += sg_sz) {
         uint r = idx >> 4u;
         uint p = idx & 15u;
@@ -533,6 +583,7 @@ void main() {
           o_v4[(qi * pc.q_heads + qh) * v4_per_head + p] = out_v;
         }
       }
+#endif
     }
     barrier();
   }

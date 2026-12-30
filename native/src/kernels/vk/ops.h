@@ -494,11 +494,14 @@ class Kernels {
   vk::ComputePipeline gemm_w4a4_coop_;
   vk::ComputePipeline attn_bf16_;
   vk::ComputePipeline attn_bf16_coop_;
+  vk::ComputePipeline attn_bf16_coop_reg_;
   vk::ComputePipeline attn_bf16_coop_d128_;
+  vk::ComputePipeline attn_bf16_coop_d128_reg_;
   vk::ComputePipeline attn_bf16_coop_d256_;
   vk::ComputePipeline spark_k_means_;
   vk::ComputePipeline attn_spark_bf16_;
   vk::ComputePipeline attn_spark_coop_d128_;
+  vk::ComputePipeline attn_spark_coop_d128_reg_;
   vk::ComputePipeline mid_attn_f32_;
   vk::ComputePipeline sampler_f32_;
   vk::ComputePipeline conv2d_bf16_;
@@ -523,6 +526,7 @@ class Kernels {
   bool i8_buf_used_ = false;
   bool has_coop_mat_fp16_ = false;
   bool has_coop_mat_int8_ = false;
+  bool use_attn_reg_accum_ = false;
 };
 
 }

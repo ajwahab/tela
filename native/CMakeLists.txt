@@ -375,6 +375,35 @@ if(_tela_backend_resolved STREQUAL "vulkan")
         )
         list(APPEND _vk_shader_headers "${_chdr}")
       endforeach()
+      foreach(_rsh IN ITEMS attn_bf16_coop attn_bf16_coop_d128 attn_spark_coop_d128)
+        set(_rcomp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_rsh}.comp")
+        set(_rspv "${_vk_gen_dir}/${_rsh}_reg.spv")
+        set(_rhdr "${_vk_gen_dir}/vk_${_rsh}_reg_spv.h")
+        set(_ropt "")
+        if(TELA_GLSLC)
+          set(_rcmd ${TELA_GLSLC} --target-env=vulkan1.3 -O -DTELA_VK_ATTN_REG_ACCUM=1 -o "${_rspv}" "${_rcomp}")
+        else()
+          set(_rcmd ${TELA_GLSLANG} -V --target-env vulkan1.3 -DTELA_VK_ATTN_REG_ACCUM=1 -o "${_rspv}" "${_rcomp}")
+          if(TELA_SPIRV_OPT)
+            set(_ropt COMMAND ${TELA_SPIRV_OPT} -O "${_rspv}" -o "${_rspv}")
+          endif()
+        endif()
+        set(_rval "")
+        if(TELA_SPIRV_VAL)
+          set(_rval COMMAND ${TELA_SPIRV_VAL} --target-env vulkan1.3 "${_rspv}")
+        endif()
+        add_custom_command(
+          OUTPUT "${_rhdr}"
+          COMMAND ${_rcmd}
+          ${_ropt}
+          ${_rval}
+          COMMAND ${CMAKE_COMMAND} -DIN=${_rspv} -DOUT=${_rhdr} -DNAME=${_rsh}_reg -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+          DEPENDS "${_rcomp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+          COMMENT "Compiling Vulkan cooperative matrix reg-accum shader ${_rsh}.comp -> SPIR-V"
+          VERBATIM
+        )
+        list(APPEND _vk_shader_headers "${_rhdr}")
+      endforeach()
     endif()
   endif()
   message(STATUS "tela vulkan cooperative matrix shader: ${_vk_coop_enabled}")
