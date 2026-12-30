@@ -6,6 +6,7 @@
 #include "preview.h"
 #include "pull.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 #include "vk/commands.h"
 #include "vk/flags.h"
 
