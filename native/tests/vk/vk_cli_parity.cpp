@@ -1,12 +1,12 @@
 #include "core/os.h"
+#include "core/os_net.h"
 #include "core/safetensors.h"
 #include "engine/banner.h"
 #include "engine/preview_options.h"
-#include "text/tokenizer.h"
+#include "models/common/tokenizer_io.h"
 #include "vk/flags.h"
 #include "vk/render_exec.h"
 
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <chrono>
@@ -26,6 +26,125 @@ namespace {
 
 namespace fs = std::filesystem;
 namespace vf = tela::cli::vk_flags;
+
+struct SimpleHttpResponse {
+  int status = 0;
+  std::vector<std::pair<std::string, std::string>> headers;
+  std::string body;
+
+  std::string get_header_value(std::string_view name) const {
+    const std::string want = tela::parse::ascii_lower(std::string(name));
+    for (const auto& [k, v] : headers) {
+      if (tela::parse::ascii_lower(k) == want) return v;
+    }
+    return {};
+  }
+};
+
+class SimpleHttpClient {
+ public:
+  SimpleHttpClient(std::string host, int port) : host_(std::move(host)), port_(port) {}
+
+  std::optional<SimpleHttpResponse> Get(std::string_view path) const { return request("GET", path, "", ""); }
+  std::optional<SimpleHttpResponse> Delete(std::string_view path) const { return request("DELETE", path, "", ""); }
+  std::optional<SimpleHttpResponse> Post(std::string_view path, std::string_view body,
+                                         std::string_view content_type) const {
+    return request("POST", path, body, content_type);
+  }
+
+ private:
+  std::optional<SimpleHttpResponse> request(std::string_view method, std::string_view path, std::string_view body,
+                                            std::string_view content_type) const {
+    seppia::os::SocketHandle fd = seppia::os::k_invalid_socket;
+    try {
+      fd = seppia::os::connect_tcp_ip(host_, static_cast<std::uint16_t>(port_), 2000);
+    } catch (...) {
+      return std::nullopt;
+    }
+    if (fd == seppia::os::k_invalid_socket) return std::nullopt;
+    struct Guard {
+      seppia::os::SocketHandle s;
+      ~Guard() { seppia::os::close_socket(s); }
+    } g{fd};
+
+    std::string raw;
+    raw.reserve(256 + body.size());
+    raw += method;
+    raw += ' ';
+    raw += path;
+    raw += " HTTP/1.1\r\nHost: ";
+    raw += host_;
+    raw += ':';
+    raw += std::to_string(port_);
+    raw += "\r\nConnection: close\r\n";
+    if (!content_type.empty()) {
+      raw += "Content-Type: ";
+      raw += content_type;
+      raw += "\r\n";
+    }
+    if (!body.empty() || method == "POST") {
+      raw += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    raw += "\r\n";
+    raw += body;
+
+    std::size_t off = 0;
+    while (off < raw.size()) {
+      bool wb = false;
+      const auto n = seppia::os::send_nonblock(
+          fd, std::span<const std::byte>(reinterpret_cast<const std::byte*>(raw.data() + off), raw.size() - off), wb);
+      if (n > 0) {
+        off += static_cast<std::size_t>(n);
+      } else if (wb) {
+        if (!seppia::os::wait_socket(fd, false, true, 5000)) return std::nullopt;
+      } else {
+        return std::nullopt;
+      }
+    }
+
+    std::string resp;
+    std::array<std::byte, 8192> buf{};
+    for (;;) {
+      bool wb = false;
+      const auto n = seppia::os::recv_nonblock(fd, buf, wb);
+      if (n > 0) {
+        resp.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(n));
+      } else if (n == 0) {
+        break;
+      } else if (wb) {
+        if (!seppia::os::wait_socket(fd, true, false, 5000)) return std::nullopt;
+      } else {
+        return std::nullopt;
+      }
+    }
+
+    const std::size_t hdr_end = resp.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) return std::nullopt;
+    SimpleHttpResponse out;
+    const std::string_view head(resp.data(), hdr_end);
+    const std::size_t line0 = head.find("\r\n");
+    const std::string_view status_line = head.substr(0, line0);
+    const std::size_t sp1 = status_line.find(' ');
+    if (sp1 == std::string_view::npos) return std::nullopt;
+    out.status = std::atoi(std::string(status_line.substr(sp1 + 1, 3)).c_str());
+    std::size_t pos = (line0 == std::string_view::npos) ? head.size() : (line0 + 2);
+    while (pos < head.size()) {
+      const std::size_t nl = head.find("\r\n", pos);
+      const std::string_view line = (nl == std::string_view::npos) ? head.substr(pos) : head.substr(pos, nl - pos);
+      if (const std::size_t col = line.find(':'); col != std::string_view::npos) {
+        out.headers.emplace_back(std::string(tela::parse::trim(line.substr(0, col))),
+                                 std::string(tela::parse::trim(line.substr(col + 1))));
+      }
+      if (nl == std::string_view::npos) break;
+      pos = nl + 2;
+    }
+    out.body = resp.substr(hdr_end + 4);
+    return out;
+  }
+
+  std::string host_;
+  int port_ = 0;
+};
 
 void require(bool ok, const std::string& msg) {
   if (!ok) throw std::runtime_error(msg);
@@ -869,9 +988,7 @@ void test_cli_binary(const fs::path& bin) {
       tela::os::Process srv({bin.string(), "serve", "--listen", listen_arg, "--models", serve_models.string(),
                              "--start-free", "--allow-legacy-render", "--cors-origin", "*"},
                             false, true, true);
-      httplib::Client cli("127.0.0.1", test_port);
-      cli.set_connection_timeout(2, 0);
-      cli.set_read_timeout(5, 0);
+      SimpleHttpClient cli("127.0.0.1", test_port);
       bool up = false;
       for (int attempt = 0; attempt < 40; ++attempt) {
         if (auto r = cli.Get("/livez"); r && r->status == 200) {
@@ -972,8 +1089,8 @@ void test_cli_binary(const fs::path& bin) {
     {
       const fs::path tok_dir = fs::path(TELA_ASSETS_DIR) / "qwen2-tokenizer";
       if (fs::is_directory(tok_dir)) {
-        const tela::text::Tokenizer tok(tok_dir);
-        const auto ids = tok.encode("a beaver laying on its back flapping its right flipper");
+        const auto tok = tela::tokenizer_io::load(tok_dir);
+        const auto ids = tok.encode("a beaver laying on its back flapping its right flipper", true);
         require(ids.size() >= 8, "qwen2-tokenizer should produce prompt token IDs");
       }
     }

@@ -583,7 +583,7 @@ int main() {
     }
     tela::write_safetensors(tmp_mm, me);
     const auto mm_enc = tela::qwen3vl_vk::Encoder::load(ctx, tmp_mm, tela::vk_nn::WeightFormat::bf16, 32, m_hd);
-    const tela::text::Tokenizer tok(tmp_tok);
+    const auto tok = tela::tokenizer_io::load(tmp_tok);
     std::error_code rm_ec;
     std::filesystem::remove(tmp_mm, rm_ec);
     std::filesystem::remove_all(tmp_tok, rm_ec);

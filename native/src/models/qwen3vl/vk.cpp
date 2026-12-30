@@ -993,10 +993,10 @@ std::vector<BF16> Encoder::encode(vk::Context& ctx, vk_ops::Kernels& ops, std::s
 }
 
 MultimodalOutput Encoder::encode_multimodal(vk::Context& ctx, vk_ops::Kernels& ops,
-                                            const text::Tokenizer& tokenizer, std::span<const Picture> sheets,
+                                            const seppia::text::Tokenizer& tokenizer, std::span<const Picture> sheets,
                                             std::string_view prompt, std::string_view picture_label) const {
   if (sheets.empty() || !cfg_.has_vision() || !file_) {
-    const std::vector<std::int32_t> ids = tokenizer.encode(prompt);
+    const std::vector<std::int32_t> ids = tokenizer.encode(prompt, true);
     MultimodalOutput out;
     out.states = encode(ctx, ops, ids);
     out.tags.assign(ids.size(), 1u);
@@ -1008,11 +1008,11 @@ MultimodalOutput Encoder::encode_multimodal(vk::Context& ctx, vk_ops::Kernels& o
   std::vector<VisionSpan> spans;
   spans.reserve(sheets.size());
 
-  const std::int32_t vs_id = tokenizer.special_id("<|vision_start|>");
-  const std::int32_t ve_id = tokenizer.special_id("<|vision_end|>");
+  const std::int32_t vs_id = tokenizer_io::require_token_id(tokenizer, "<|vision_start|>");
+  const std::int32_t ve_id = tokenizer_io::require_token_id(tokenizer, "<|vision_end|>");
   auto append_txt = [&](std::string_view txt) {
     if (txt.empty()) return;
-    const auto tids = tokenizer.encode(txt);
+    const auto tids = tokenizer.encode(txt, true);
     ids.insert(ids.end(), tids.begin(), tids.end());
     tags.insert(tags.end(), tids.size(), 1u);
   };

@@ -13,7 +13,7 @@
 #include "kernels/vk/ops.h"
 #include "models/common/guidance_vk.h"
 #include "models/common/sampler_vk.h"
-#include "text/tokenizer.h"
+#include "models/common/tokenizer_io.h"
 #include "models/diffusion_vk.h"
 #include "models/h3/audio_vae_vk.h"
 #include "models/h3/av_latent.h"
@@ -27,9 +27,11 @@
 #include "models/seedvr2/vk.h"
 #include "nn/vk.h"
 #include "serve/auth.h"
+#include "serve/multipart.h"
+#include "serve/reactor.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -159,15 +161,13 @@ std::int64_t unix_ts() noexcept {
   return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-bool check_auth(const httplib::Request& req, const std::string& expected) {
+bool check_auth(const seppia::serve::HttpRequest& req, const std::string& expected) {
   if (expected.empty()) return true;
-  const std::string x_key = req.has_header("X-API-Key") ? req.get_header_value("X-API-Key") : std::string{};
-  const std::string auth_hdr = req.has_header("Authorization") ? req.get_header_value("Authorization") : std::string{};
-  const std::string_view presented = auth::presented_key(x_key, auth_hdr);
-  return !presented.empty() && auth::keys_match(presented, expected);
+  const std::string_view presented = tela::serve::auth::presented_key(req.header("X-API-Key"), req.header("Authorization"));
+  return !presented.empty() && tela::serve::auth::keys_match(presented, expected);
 }
 
-void add_cors(httplib::Response& res, const std::string& cors_origin) {
+void add_cors(seppia::serve::HttpResponse& res, const std::string& cors_origin) {
   if (!cors_origin.empty()) {
     res.set_header("Access-Control-Allow-Origin", cors_origin);
     res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key");
@@ -175,10 +175,40 @@ void add_cors(httplib::Response& res, const std::string& cors_origin) {
   }
 }
 
-void write_json(httplib::Response& res, int status, const json& body, const std::string& cors_origin = {}) {
+void write_json(seppia::serve::HttpResponse& res, int status, const json& body, const std::string& cors_origin = {}) {
   add_cors(res, cors_origin);
   res.status = status;
-  res.set_content(body.dump() + "\n", "application/json");
+  res.content_type = "application/json";
+  res.body = body.dump() + "\n";
+}
+
+bool is_multipart(const seppia::serve::HttpRequest& req) {
+  const std::string ct = parse::ascii_lower(std::string(req.header("Content-Type")));
+  return ct.find("multipart/form-data") != std::string::npos;
+}
+
+std::optional<std::string> query_param(std::string_view query, std::string_view key) {
+  std::size_t pos = 0;
+  while (pos < query.size()) {
+    const std::size_t amp = query.find('&', pos);
+    const std::string_view pair = (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+    const std::size_t eq = pair.find('=');
+    if (eq != std::string_view::npos && pair.substr(0, eq) == key) {
+      return std::string(pair.substr(eq + 1));
+    }
+    if (amp == std::string_view::npos) break;
+    pos = amp + 1;
+  }
+  return std::nullopt;
+}
+
+bool match_segment(std::string_view path, std::string_view prefix, std::string_view suffix, std::string& id_out) {
+  if (path.size() <= prefix.size() + suffix.size()) return false;
+  if (!path.starts_with(prefix) || !path.ends_with(suffix)) return false;
+  const std::string_view seg = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
+  if (seg.empty() || seg.find('/') != std::string_view::npos) return false;
+  id_out.assign(seg);
+  return true;
 }
 
 std::string detect_ckpt_family(const fs::path& p) {
@@ -437,8 +467,8 @@ struct ServerState {
         if (tok_dir.empty()) {
           throw std::runtime_error("serve: H3 prompt encoding requires --tokenizer <qwen2-tokenizer>");
         }
-        const text::Tokenizer tok(tok_dir, vk_render_helpers::h3_added_tokens());
-        const std::vector<std::int32_t> ids = tok.encode(prompt);
+        const seppia::text::Tokenizer tok = tokenizer_io::load(tok_dir, vk_render_helpers::h3_added_tokens());
+        const std::vector<std::int32_t> ids = tok.encode(prompt, true);
         const auto enc = qwen3vl_vk::Encoder::load(*ctx, te, parse_weight_format(quant), group_size);
         const std::vector<BF16> hid = enc.encode(*ctx, *ops, ids);
         text_cond.resize(hid.size());
@@ -571,7 +601,7 @@ struct ServerState {
   }
 };
 
-bool require_allowed_local_path(const ServerState& state, const fs::path& p, httplib::Response& res) {
+bool require_allowed_local_path(const ServerState& state, const fs::path& p, seppia::serve::HttpResponse& res) {
   if (!state.allow_local_paths) {
     write_json(res, 403, {{"error", {{"message", "local filesystem paths require --allow-local-paths"}}}},
                state.cors_origin);
@@ -714,7 +744,7 @@ int run(const std::vector<std::string>& args) {
   (void)log_format;
 
   const std::string api_key =
-      auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
+      tela::serve::auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
   const auto roots = parse::model_search_roots(models_dir);
   if (!checkpoint.empty() && !fs::exists(checkpoint)) {
     checkpoint = parse::resolve_model(checkpoint, "diffusion_models", roots, "checkpoint", true, false);
@@ -829,147 +859,23 @@ int run(const std::vector<std::string>& args) {
     }
   } worker_guard{state, worker};
 
-  httplib::Server svr;
-  svr.set_payload_max_length(static_cast<std::size_t>(max_body_mb) << 20u);
-
-  svr.Options(R"(.*)", [&](const httplib::Request&, httplib::Response& res) {
-    add_cors(res, state.cors_origin);
-    res.status = 204;
-  });
-
-  svr.Get("/livez", [&](const httplib::Request&, httplib::Response& res) {
-    ++state.req_total;
-    write_json(res, 200, {{"status", "ok"}, {"alive", true}}, state.cors_origin);
-  });
-
-  svr.Get("/readyz", [&](const httplib::Request&, httplib::Response& res) {
-    ++state.req_total;
-    if (state.ready.load() && !state.draining.load()) {
-      write_json(res, 200, {{"status", "ok"}, {"ready", true}}, state.cors_origin);
-    } else {
-      res.set_header("Retry-After", "2");
-      write_json(res, 503, {{"status", "unavailable"}, {"ready", false}}, state.cors_origin);
-    }
-  });
-
-  svr.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
-    ++state.req_total;
-    std::size_t q_sz = 0, act = 0;
-    {
-      std::lock_guard<std::mutex> lk(state.jobs_mu);
-      q_sz = state.queue.size();
-      act = state.active_job_id.empty() ? 0u : 1u;
-    }
-    std::uint64_t vram_free = 0;
-    {
-      std::lock_guard<std::mutex> lk(state.mu);
-      if (state.ctx && state.ctx->valid()) {
-        vram_free = state.ctx->memory_info().free_bytes;
-      } else if (device >= 0 && std::size_t(device) < state.cached_devices.size()) {
-        vram_free = state.cached_devices[std::size_t(device)].vram_free_bytes;
-      }
-    }
-    std::string body;
-    body += "tela_ready " + std::to_string((state.ready.load() && !state.draining.load()) ? 1 : 0) + "\n";
-    body += "tela_jobs_queued " + std::to_string(q_sz) + "\n";
-    body += "tela_jobs_active " + std::to_string(act) + "\n";
-    body += "tela_requests_total " + std::to_string(state.req_total.load()) + "\n";
-    body += "tela_renders_total " + std::to_string(state.renders_total.load()) + "\n";
-    body += "tela_vram_free_bytes " + std::to_string(vram_free) + "\n";
-    add_cors(res, state.cors_origin);
-    res.status = 200;
-    res.set_content(body, "text/plain; version=0.0.4");
-  });
-
-  svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
-    ++state.req_total;
-    std::lock_guard<std::mutex> lk(state.mu);
-    json gpu = json::object();
-    if (state.ctx && state.ctx->valid()) {
-      const auto mem = state.ctx->memory_info();
-      gpu = {{"ok", true}, {"name", state.ctx->info().name}, {"driver", state.ctx->info().driver_name},
-             {"api_version", vk::format_api_version(state.ctx->info().api_version)},
-             {"vram_free_mb", mem.free_bytes >> 20}, {"vram_total_mb", mem.total_bytes >> 20},
-             {"coop_mat_fp16", state.ctx->info().has_coop_mat_fp16},
-             {"coop_mat_int8", state.ctx->info().has_coop_mat_int8}};
-    } else if (device >= 0 && std::size_t(device) < state.cached_devices.size()) {
-      const auto& d = state.cached_devices[std::size_t(device)];
-      gpu = {{"ok", true}, {"name", d.name}, {"driver", d.driver_name},
-             {"api_version", vk::format_api_version(d.api_version)}, {"vram_free_mb", d.vram_free_bytes >> 20},
-             {"vram_total_mb", d.vram_total_bytes >> 20}, {"coop_mat_fp16", d.has_coop_mat_fp16},
-             {"coop_mat_int8", d.has_coop_mat_int8}};
-    } else {
-      gpu = {{"ok", false}};
-    }
-    std::size_t q_sz = 0, act = 0, tot_jobs = 0;
-    {
-      std::lock_guard<std::mutex> jlk(state.jobs_mu);
-      q_sz = state.queue.size();
-      act = state.active_job_id.empty() ? 0u : 1u;
-      tot_jobs = state.jobs.size();
-    }
-    write_json(res, 200,
-               {{"ok", true}, {"status", "ok"}, {"version", TELA_VERSION}, {"abi_version", TELA_ABI_VERSION},
-                {"backend", "vulkan"}, {"loaded", state.encoder != nullptr || !state.checkpoint.empty()},
-                {"checkpoint", state.checkpoint.string()}, {"quant", state.quant},
-                {"queue", {{"queued", q_sz}, {"active", act}, {"total", tot_jobs}}},
-                {"perf", state.last_perf}, {"gpu", std::move(gpu)}},
-               state.cors_origin);
-  });
-
-  svr.Get("/devices", [&](const httplib::Request&, httplib::Response& res) {
-    ++state.req_total;
-    json list = json::array();
-    for (const auto& d : state.cached_devices) {
-      list.push_back({{"index", d.index}, {"name", d.name}, {"type", vk::device_type_name(d.device_type)},
-                      {"driver", d.driver_name}, {"api_version", vk::format_api_version(d.api_version)},
-                      {"vram_free_mb", d.vram_free_bytes >> 20}, {"vram_total_mb", d.vram_total_bytes >> 20},
-                      {"coop_mat_fp16", d.has_coop_mat_fp16}, {"coop_mat_int8", d.has_coop_mat_int8}});
-    }
-    write_json(res, 200, {{"devices", std::move(list)}}, state.cors_origin);
-  });
-
-  svr.Get("/v1/models", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    write_json(res, 200, scan_models_json(state.roots), state.cors_origin);
-  });
-
-  svr.Get(R"(/v1/models/([^/]+))", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    const std::string target = req.matches[1];
-    const json list = scan_models_json(state.roots);
-    for (const auto& item : list["data"]) {
-      if (item["id"] == target || parse::path_from_utf8(item["id"].get<std::string>()).stem().string() == target) {
-        write_json(res, 200, item, state.cors_origin);
-        return;
-      }
-    }
-    write_json(res, 404, {{"error", {{"message", "model not found: " + target}}}}, state.cors_origin);
-  });
-
-  svr.Get("/v1/refmods", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    write_json(res, 200, scan_refmods_json(state.roots), state.cors_origin);
-  });
-
-  auto handle_image_gen = [&](const httplib::Request& req, httplib::Response& res) {
+  auto handle_image_gen = [&](const seppia::serve::HttpRequest& req, seppia::serve::HttpResponse& res) {
     ++state.req_total;
     if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
     try {
       json body = json::object();
       if (!req.body.empty() && req.body.front() == '{') {
         body = json::parse(req.body);
-      } else if (req.is_multipart_form_data()) {
-        for (const auto& [fk, fv] : req.form.fields) {
-          if (fk == "n") {
+      } else if (is_multipart(req)) {
+        const auto mp = tela::serve::MultipartForm::parse(req.header("Content-Type"), req.body);
+        if (!mp.ok) throw std::runtime_error(mp.error);
+        for (const auto& part : mp.form.parts()) {
+          if (part.name == "n") {
             int nv = 1;
-            if (!vk_flags::read_integer(fv.content, nv)) throw std::runtime_error("invalid integer for 'n'");
+            if (!vk_flags::read_integer(part.bytes(), nv)) throw std::runtime_error("invalid integer for 'n'");
             body["n"] = nv;
           } else {
-            body[fk] = fv.content;
+            body[part.name] = std::string(part.bytes());
           }
         }
       }
@@ -1023,394 +929,8 @@ int run(const std::vector<std::string>& args) {
     }
   };
 
-  svr.Post("/v1/images/generations", handle_image_gen);
-  svr.Post("/v1/images/edits", handle_image_gen);
-
-  svr.Get(R"(/v1/images/([^/]+)/content)", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    const std::string id = req.matches[1];
-    ImageArtifact art;
-    {
-      std::lock_guard<std::mutex> jlk(state.jobs_mu);
-      auto it = state.images.find(id);
-      if (it == state.images.end() || !fs::exists(it->second.path)) {
-        write_json(res, 404, {{"error", {{"message", "image not found"}}}}, state.cors_origin);
-        return;
-      }
-      art = it->second;
-    }
-    std::ifstream in(art.path, std::ios::binary);
-    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    add_cors(res, state.cors_origin);
-    res.status = 200;
-    res.set_content(std::move(bytes), art.mime);
-  });
-
-  svr.Get("/v1/videos", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    int limit = 20;
-    if (req.has_param("limit")) {
-      int parsed_limit = 0;
-      if (!vk_flags::read_integer(req.get_param_value("limit"), parsed_limit) || parsed_limit < 1) {
-        write_json(res, 400, {{"error", {{"message", "invalid 'limit' query parameter"}}}}, state.cors_origin);
-        return;
-      }
-      limit = std::clamp(parsed_limit, 1, 100);
-    }
-    const std::string order = req.has_param("order") ? parse::ascii_lower(req.get_param_value("order")) : "desc";
-    const std::string after = req.has_param("after") ? req.get_param_value("after") : "";
-    json data = json::array();
-    {
-      std::lock_guard<std::mutex> jlk(state.jobs_mu);
-      std::vector<std::string> ids = state.job_order;
-      if (order != "asc") std::reverse(ids.begin(), ids.end());
-      bool past = after.empty();
-      for (const std::string& id : ids) {
-        if (!past) {
-          if (id == after) past = true;
-          continue;
-        }
-        if (auto it = state.jobs.find(id); it != state.jobs.end()) {
-          data.push_back(it->second.to_json());
-          if (int(data.size()) >= limit) break;
-        }
-      }
-    }
-    write_json(res, 200, {{"object", "list"}, {"data", std::move(data)}}, state.cors_origin);
-  });
-
-  svr.Post("/v1/videos", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    try {
-      json body = json::object();
-      if (!req.body.empty() && req.body.front() == '{') body = json::parse(req.body);
-      else if (req.is_multipart_form_data()) {
-        for (const auto& [fk, fv] : req.form.fields) {
-          if (fk == "frames") {
-            int fv_int = 4;
-            if (!vk_flags::read_integer(fv.content, fv_int)) throw std::runtime_error("invalid integer for 'frames'");
-            body["frames"] = fv_int;
-          } else {
-            body[fk] = fv.content;
-          }
-        }
-      }
-      VideoJob job;
-      job.id = "vid_" + std::to_string(state.id_seq.fetch_add(1));
-      job.prompt = body.value("prompt", "");
-      job.model = body.value("model", "");
-      if (!job.model.empty()) (void)state.resolve_ckpt(job.model);
-      job.preview_opt = parse_http_preview_field(body);
-      if (body.contains("size") && body["size"].is_string()) {
-        std::tie(job.width, job.height) = vk_flags::parse_size_spec(body["size"].get<std::string>());
-      } else {
-        job.width = body.value("width", 64);
-        job.height = body.value("height", 64);
-      }
-      if (body.contains("seconds") && body["seconds"].is_number()) {
-        job.frames = vk_flags::seconds_to_h3_frames(body["seconds"].get<double>());
-      } else {
-        job.frames = body.value("frames", 4);
-      }
-      job.steps = body.value("steps", 4);
-      job.seed = body.value("seed", std::uint64_t{42});
-      job.cfg = body.value("cfg", 1.0f);
-      job.created_at = unix_ts();
-      job.output_path = state.work_dir / (job.id + ".mp4");
-      job.preview_path = state.work_dir / (job.id + "_preview.png");
-      {
-        std::lock_guard<std::mutex> jlk(state.jobs_mu);
-        state.evict_expired_locked();
-        if (int(state.queue.size()) >= state.max_queue) {
-          write_json(res, 429, {{"error", {{"message", "video queue is full"}}}}, state.cors_origin);
-          return;
-        }
-        state.job_order.push_back(job.id);
-        state.jobs[job.id] = job;
-        state.queue.push_back(job.id);
-      }
-      state.jobs_cv.notify_one();
-      res.set_header("openai-poll-after-ms", "1000");
-      write_json(res, 202, job.to_json(), state.cors_origin);
-    } catch (const std::exception& e) {
-      write_json(res, 400, {{"error", {{"message", e.what()}}}}, state.cors_origin);
-    }
-  });
-
-  svr.Get(R"(/v1/videos/([^/]+))", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    const std::string id = req.matches[1];
-    std::lock_guard<std::mutex> jlk(state.jobs_mu);
-    auto it = state.jobs.find(id);
-    if (it == state.jobs.end()) {
-      write_json(res, 404, {{"error", {{"message", "video job not found"}}}}, state.cors_origin);
-      return;
-    }
-    if (it->second.status == "queued" || it->second.status == "in_progress") {
-      res.set_header("openai-poll-after-ms", "1000");
-    }
-    write_json(res, 200, it->second.to_json(), state.cors_origin);
-  });
-
-  svr.Get(R"(/v1/videos/([^/]+)/content)", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    const std::string id = req.matches[1];
-    VideoJob snap;
-    {
-      std::lock_guard<std::mutex> jlk(state.jobs_mu);
-      auto it = state.jobs.find(id);
-      if (it == state.jobs.end()) {
-        write_json(res, 404, {{"error", {{"message", "video job not found"}}}}, state.cors_origin);
-        return;
-      }
-      snap = it->second;
-    }
-    if (snap.status == "failed") {
-      write_json(res, 400, {{"error", {{"code", "video_failed"}, {"message", snap.error}}}}, state.cors_origin);
-      return;
-    }
-    if (snap.status != "completed" || !fs::exists(snap.output_path)) {
-      write_json(res, 409, {{"error", {{"message", "video job not yet completed"}}}}, state.cors_origin);
-      return;
-    }
-    std::ifstream in(snap.output_path, std::ios::binary);
-    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    add_cors(res, state.cors_origin);
-    res.status = 200;
-    res.set_content(std::move(bytes), "video/mp4");
-  });
-
-  svr.Get(R"(/v1/videos/([^/]+)/preview)", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    const std::string id = req.matches[1];
-    fs::path ppath;
-    {
-      std::lock_guard<std::mutex> jlk(state.jobs_mu);
-      auto it = state.jobs.find(id);
-      if (it == state.jobs.end() || it->second.status != "in_progress" || it->second.preview_path.empty()) {
-        write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
-        return;
-      }
-      ppath = it->second.preview_path;
-    }
-    std::error_code ec;
-    if (!fs::is_regular_file(ppath, ec) || ec) {
-      write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
-      return;
-    }
-    std::ifstream in(ppath, std::ios::binary);
-    if (!in) {
-      write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
-      return;
-    }
-    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    add_cors(res, state.cors_origin);
-    res.status = 200;
-    res.set_content(std::move(bytes), "image/png");
-  });
-
-  svr.Get(R"(/v1/videos/([^/]+)/events)", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    const std::string id = req.matches[1];
-    VideoJob snap;
-    {
-      std::unique_lock<std::mutex> lk(state.jobs_mu);
-      auto it = state.jobs.find(id);
-      if (it == state.jobs.end()) {
-        write_json(res, 404, {{"error", {{"message", "video job not found"}}}}, state.cors_origin);
-        return;
-      }
-      state.jobs_cv.wait_for(lk, std::chrono::seconds(30), [&]() {
-        auto j = state.jobs.find(id);
-        return state.stopping || j == state.jobs.end() || j->second.status == "completed" ||
-               j->second.status == "failed";
-      });
-      if (auto j = state.jobs.find(id); j != state.jobs.end()) snap = j->second;
-    }
-    const std::string ev = (snap.status == "completed") ? "completed" : (snap.status == "failed" ? "failed" : "progress");
-    const std::string payload = "event: " + ev + "\ndata: " + snap.to_json().dump() + "\n\n";
-    add_cors(res, state.cors_origin);
-    res.status = 200;
-    res.set_content(payload, "text/event-stream");
-  });
-
-  svr.Post(R"(/v1/videos/([^/]+)/remix)", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    try {
-      const std::string src_id = req.matches[1];
-      const json body = json::parse(req.body);
-      VideoJob src_job;
-      {
-        std::lock_guard<std::mutex> jlk(state.jobs_mu);
-        auto it = state.jobs.find(src_id);
-        if (it == state.jobs.end()) {
-          write_json(res, 404, {{"error", {{"message", "source video job not found"}}}}, state.cors_origin);
-          return;
-        }
-        if (it->second.status != "completed") {
-          write_json(res, 409, {{"error", {{"message", "source video job is not completed"}}}}, state.cors_origin);
-          return;
-        }
-        src_job = it->second;
-      }
-      VideoJob job = src_job;
-      job.id = "vid_" + std::to_string(state.id_seq.fetch_add(1));
-      job.status = "queued";
-      job.progress = 0;
-      job.error.clear();
-      job.remixed_from = src_id;
-      job.prompt = body.value("prompt", src_job.prompt);
-      job.seed = body.value("seed", src_job.seed + 1u);
-      if (body.contains("preview")) job.preview_opt = parse_http_preview_field(body);
-      job.created_at = unix_ts();
-      job.completed_at = 0;
-      job.output_path = state.work_dir / (job.id + ".mp4");
-      job.preview_path = state.work_dir / (job.id + "_preview.png");
-      {
-        std::lock_guard<std::mutex> jlk(state.jobs_mu);
-        state.evict_expired_locked();
-        if (int(state.queue.size()) >= state.max_queue) {
-          write_json(res, 429, {{"error", {{"message", "video queue is full"}}}}, state.cors_origin);
-          return;
-        }
-        state.job_order.push_back(job.id);
-        state.jobs[job.id] = job;
-        state.queue.push_back(job.id);
-      }
-      state.jobs_cv.notify_one();
-      write_json(res, 202, job.to_json(), state.cors_origin);
-    } catch (const std::exception& e) {
-      write_json(res, 400, {{"error", {{"message", e.what()}}}}, state.cors_origin);
-    }
-  });
-
-  svr.Delete(R"(/v1/videos/([^/]+))", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    const std::string id = req.matches[1];
-    fs::path rm_path, rm_preview;
-    {
-      std::lock_guard<std::mutex> jlk(state.jobs_mu);
-      auto it = state.jobs.find(id);
-      if (it == state.jobs.end()) {
-        write_json(res, 404, {{"error", {{"message", "video job not found"}}}}, state.cors_origin);
-        return;
-      }
-      if (it->second.status == "in_progress") {
-        write_json(res, 409, {{"error", {{"message", "cannot delete in-progress job"}}}}, state.cors_origin);
-        return;
-      }
-      rm_path = it->second.output_path;
-      rm_preview = it->second.preview_path;
-      state.jobs.erase(it);
-      std::erase(state.job_order, id);
-      std::erase(state.queue, id);
-    }
-    std::error_code ec;
-    if (!rm_path.empty()) fs::remove(rm_path, ec);
-    if (!rm_preview.empty()) fs::remove(rm_preview, ec);
-    write_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}}, state.cors_origin);
-  });
-
-  svr.Post("/v1/encode", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    try {
-      const json body = json::parse(req.body);
-      if (!body.contains("tokens") || !body["tokens"].is_array() || body["tokens"].empty()) {
-        write_json(res, 400, {{"error", "missing non-empty 'tokens' integer array"}}, state.cors_origin);
-        return;
-      }
-      std::vector<std::int32_t> ids;
-      ids.reserve(body["tokens"].size());
-      for (const auto& t : body["tokens"]) ids.push_back(t.get<std::int32_t>());
-      const bool kv_flag = body.value("kv_cache", false);
-      const bool ret_vals = body.value("return_values", false);
-
-      fs::path ckpt = state.checkpoint;
-      if (body.contains("checkpoint")) {
-        ckpt = parse::path_from_utf8(body["checkpoint"].get<std::string>());
-        if (!require_allowed_local_path(state, ckpt, res)) return;
-      }
-      if (ckpt.empty()) {
-        write_json(res, 400, {{"error", "no checkpoint loaded; pass --checkpoint or JSON 'checkpoint'"}}, state.cors_origin);
-        return;
-      }
-      std::lock_guard<std::mutex> lk(state.mu);
-      const std::string qfmt = body.value("quant", state.quant);
-      const int gsz = body.value("group_size", state.group_size);
-      state.ensure_loaded(ckpt, qfmt, gsz);
-
-      const auto t0 = std::chrono::steady_clock::now();
-      std::vector<BF16> out;
-      if (kv_flag) {
-        vk_nn::KVCache kv(*state.ctx, state.encoder->config().layers, static_cast<int>(ids.size()),
-                          state.encoder->config().kv_heads, state.encoder->config().head_dim);
-        out = state.encoder->encode(*state.ctx, *state.ops, ids, &kv);
-      } else {
-        out = state.encoder->encode(*state.ctx, *state.ops, ids);
-      }
-      const double elapsed_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      double sum = 0.0, sq = 0.0;
-      for (BF16 v : out) {
-        const double f = double(host_dtype::bf16_to_float(v));
-        sum += f;
-        sq += f * f;
-      }
-      json reply = {{"ok", true}, {"backend", "vulkan"}, {"model", "qwen3vl_vk"}, {"seq_len", ids.size()},
-                    {"hidden", state.encoder->config().hidden}, {"dtype", "bf16"}, {"elapsed_ms", elapsed_ms},
-                    {"mean", out.empty() ? 0.0 : (sum / double(out.size()))}, {"norm_l2", std::sqrt(sq)}};
-      if (ret_vals) {
-        json arr = json::array();
-        for (BF16 v : out) arr.push_back(host_dtype::bf16_to_float(v));
-        reply["hidden_states"] = std::move(arr);
-      }
-      write_json(res, 200, reply, state.cors_origin);
-    } catch (const std::exception& e) {
-      write_json(res, 500, {{"error", e.what()}}, state.cors_origin);
-    }
-  });
-
-  svr.Post("/v1/quantize", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    try {
-      const json body = json::parse(req.body);
-      const fs::path in_p = parse::path_from_utf8(body.at("in").get<std::string>());
-      const fs::path out_p = parse::path_from_utf8(body.at("out").get<std::string>());
-      if (!require_allowed_local_path(state, in_p, res)) return;
-      if (!require_allowed_local_path(state, out_p, res)) return;
-      const std::string fmt = body.value("format", "int8");
-      const int gsz = body.value("group_size", 32);
-      const QuantizeSummary s = quantize_checkpoint(in_p, out_p, fmt, gsz);
-      write_json(res, 200,
-                 {{"ok", true}, {"output", s.output.string()}, {"format", s.format},
-                  {"quantized_tensors", s.quantized_tensors}, {"copied_tensors", s.copied_tensors},
-                  {"input_bytes", s.input_bytes}, {"output_bytes", s.output_bytes}},
-                 state.cors_origin);
-    } catch (const std::exception& e) {
-      write_json(res, 400, {{"error", e.what()}}, state.cors_origin);
-    }
-  });
-
-  svr.Post("/free", [&](const httplib::Request& req, httplib::Response& res) {
-    ++state.req_total;
-    if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    std::lock_guard<std::mutex> lk(state.mu);
-    state.free_vram();
-    write_json(res, 200, {{"ok", true}, {"freed", true}}, state.cors_origin);
-  });
-
-  auto handle_direct_render = [&](const httplib::Request& req, httplib::Response& res, bool is_legacy) {
+  auto handle_direct_render = [&](const seppia::serve::HttpRequest& req, seppia::serve::HttpResponse& res,
+                                  bool is_legacy) {
     ++state.req_total;
     if (is_legacy && !state.allow_legacy_render) {
       write_json(res, 404, {{"error", "legacy /render is disabled; pass --allow-legacy-render"}}, state.cors_origin);
@@ -1447,25 +967,560 @@ int run(const std::vector<std::string>& args) {
     }
   };
 
-  svr.Post("/v1/render", [&](const httplib::Request& req, httplib::Response& res) {
-    handle_direct_render(req, res, false);
-  });
-  svr.Post("/render", [&](const httplib::Request& req, httplib::Response& res) {
-    handle_direct_render(req, res, true);
-  });
+  auto dispatch_request = [&](const seppia::serve::HttpRequest& req) -> seppia::serve::HttpResponse {
+    seppia::serve::HttpResponse res;
+    const std::string_view method = req.method;
+    const std::string_view path = req.path;
+    std::string seg_id;
+
+    if (method == "OPTIONS") {
+      add_cors(res, state.cors_origin);
+      res.status = 204;
+      res.content_type = "text/plain";
+      return res;
+    }
+    if (method == "GET" && path == "/livez") {
+      ++state.req_total;
+      write_json(res, 200, {{"status", "ok"}, {"alive", true}}, state.cors_origin);
+      return res;
+    }
+    if (method == "GET" && path == "/readyz") {
+      ++state.req_total;
+      if (state.ready.load() && !state.draining.load()) {
+        write_json(res, 200, {{"status", "ok"}, {"ready", true}}, state.cors_origin);
+      } else {
+        res.set_header("Retry-After", "2");
+        write_json(res, 503, {{"status", "unavailable"}, {"ready", false}}, state.cors_origin);
+      }
+      return res;
+    }
+    if (method == "GET" && path == "/metrics") {
+      ++state.req_total;
+      std::size_t q_sz = 0, act = 0;
+      {
+        std::lock_guard<std::mutex> lk(state.jobs_mu);
+        q_sz = state.queue.size();
+        act = state.active_job_id.empty() ? 0u : 1u;
+      }
+      std::uint64_t vram_free = 0;
+      {
+        std::lock_guard<std::mutex> lk(state.mu);
+        if (state.ctx && state.ctx->valid()) {
+          vram_free = state.ctx->memory_info().free_bytes;
+        } else if (device >= 0 && std::size_t(device) < state.cached_devices.size()) {
+          vram_free = state.cached_devices[std::size_t(device)].vram_free_bytes;
+        }
+      }
+      std::string body;
+      body += "tela_ready " + std::to_string((state.ready.load() && !state.draining.load()) ? 1 : 0) + "\n";
+      body += "tela_jobs_queued " + std::to_string(q_sz) + "\n";
+      body += "tela_jobs_active " + std::to_string(act) + "\n";
+      body += "tela_requests_total " + std::to_string(state.req_total.load()) + "\n";
+      body += "tela_renders_total " + std::to_string(state.renders_total.load()) + "\n";
+      body += "tela_vram_free_bytes " + std::to_string(vram_free) + "\n";
+      add_cors(res, state.cors_origin);
+      res.status = 200;
+      res.content_type = "text/plain; version=0.0.4";
+      res.body = std::move(body);
+      return res;
+    }
+    if (method == "GET" && path == "/health") {
+      ++state.req_total;
+      std::lock_guard<std::mutex> lk(state.mu);
+      json gpu = json::object();
+      if (state.ctx && state.ctx->valid()) {
+        const auto mem = state.ctx->memory_info();
+        gpu = {{"ok", true}, {"name", state.ctx->info().name}, {"driver", state.ctx->info().driver_name},
+               {"api_version", vk::format_api_version(state.ctx->info().api_version)},
+               {"vram_free_mb", mem.free_bytes >> 20}, {"vram_total_mb", mem.total_bytes >> 20},
+               {"coop_mat_fp16", state.ctx->info().has_coop_mat_fp16},
+               {"coop_mat_int8", state.ctx->info().has_coop_mat_int8}};
+      } else if (device >= 0 && std::size_t(device) < state.cached_devices.size()) {
+        const auto& d = state.cached_devices[std::size_t(device)];
+        gpu = {{"ok", true}, {"name", d.name}, {"driver", d.driver_name},
+               {"api_version", vk::format_api_version(d.api_version)}, {"vram_free_mb", d.vram_free_bytes >> 20},
+               {"vram_total_mb", d.vram_total_bytes >> 20}, {"coop_mat_fp16", d.has_coop_mat_fp16},
+               {"coop_mat_int8", d.has_coop_mat_int8}};
+      } else {
+        gpu = {{"ok", false}};
+      }
+      std::size_t q_sz = 0, act = 0, tot_jobs = 0;
+      {
+        std::lock_guard<std::mutex> jlk(state.jobs_mu);
+        q_sz = state.queue.size();
+        act = state.active_job_id.empty() ? 0u : 1u;
+        tot_jobs = state.jobs.size();
+      }
+      write_json(res, 200,
+                 {{"ok", true}, {"status", "ok"}, {"version", TELA_VERSION}, {"abi_version", TELA_ABI_VERSION},
+                  {"backend", "vulkan"}, {"loaded", state.encoder != nullptr || !state.checkpoint.empty()},
+                  {"checkpoint", state.checkpoint.string()}, {"quant", state.quant},
+                  {"queue", {{"queued", q_sz}, {"active", act}, {"total", tot_jobs}}},
+                  {"perf", state.last_perf}, {"gpu", std::move(gpu)}},
+                 state.cors_origin);
+      return res;
+    }
+    if (method == "GET" && path == "/devices") {
+      ++state.req_total;
+      json list = json::array();
+      for (const auto& d : state.cached_devices) {
+        list.push_back({{"index", d.index}, {"name", d.name}, {"type", vk::device_type_name(d.device_type)},
+                        {"driver", d.driver_name}, {"api_version", vk::format_api_version(d.api_version)},
+                        {"vram_free_mb", d.vram_free_bytes >> 20}, {"vram_total_mb", d.vram_total_bytes >> 20},
+                        {"coop_mat_fp16", d.has_coop_mat_fp16}, {"coop_mat_int8", d.has_coop_mat_int8}});
+      }
+      write_json(res, 200, {{"devices", std::move(list)}}, state.cors_origin);
+      return res;
+    }
+    if (method == "GET" && path == "/v1/models") {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      write_json(res, 200, scan_models_json(state.roots), state.cors_origin);
+      return res;
+    }
+    if (method == "GET" && match_segment(path, "/v1/models/", "", seg_id)) {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      const json list = scan_models_json(state.roots);
+      for (const auto& item : list["data"]) {
+        if (item["id"] == seg_id || parse::path_from_utf8(item["id"].get<std::string>()).stem().string() == seg_id) {
+          write_json(res, 200, item, state.cors_origin);
+          return res;
+        }
+      }
+      write_json(res, 404, {{"error", {{"message", "model not found: " + seg_id}}}}, state.cors_origin);
+      return res;
+    }
+    if (method == "GET" && path == "/v1/refmods") {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      write_json(res, 200, scan_refmods_json(state.roots), state.cors_origin);
+      return res;
+    }
+    if (method == "POST" && (path == "/v1/images/generations" || path == "/v1/images/edits")) {
+      handle_image_gen(req, res);
+      return res;
+    }
+    if (method == "GET" && match_segment(path, "/v1/images/", "/content", seg_id)) {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      ImageArtifact art;
+      {
+        std::lock_guard<std::mutex> jlk(state.jobs_mu);
+        auto it = state.images.find(seg_id);
+        if (it == state.images.end() || !fs::exists(it->second.path)) {
+          write_json(res, 404, {{"error", {{"message", "image not found"}}}}, state.cors_origin);
+          return res;
+        }
+        art = it->second;
+      }
+      std::ifstream in(art.path, std::ios::binary);
+      std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      add_cors(res, state.cors_origin);
+      res.status = 200;
+      res.content_type = art.mime;
+      res.body = std::move(bytes);
+      return res;
+    }
+    if (method == "GET" && path == "/v1/videos") {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      int limit = 20;
+      if (const auto lim_v = query_param(req.query, "limit")) {
+        int parsed_limit = 0;
+        if (!vk_flags::read_integer(*lim_v, parsed_limit) || parsed_limit < 1) {
+          write_json(res, 400, {{"error", {{"message", "invalid 'limit' query parameter"}}}}, state.cors_origin);
+          return res;
+        }
+        limit = std::clamp(parsed_limit, 1, 100);
+      }
+      const auto ord_v = query_param(req.query, "order");
+      const std::string order = ord_v ? parse::ascii_lower(*ord_v) : "desc";
+      const std::string after = query_param(req.query, "after").value_or(std::string{});
+      json data = json::array();
+      {
+        std::lock_guard<std::mutex> jlk(state.jobs_mu);
+        std::vector<std::string> ids = state.job_order;
+        if (order != "asc") std::reverse(ids.begin(), ids.end());
+        bool past = after.empty();
+        for (const std::string& id : ids) {
+          if (!past) {
+            if (id == after) past = true;
+            continue;
+          }
+          if (auto it = state.jobs.find(id); it != state.jobs.end()) {
+            data.push_back(it->second.to_json());
+            if (int(data.size()) >= limit) break;
+          }
+        }
+      }
+      write_json(res, 200, {{"object", "list"}, {"data", std::move(data)}}, state.cors_origin);
+      return res;
+    }
+    if (method == "POST" && path == "/v1/videos") {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      try {
+        json body = json::object();
+        if (!req.body.empty() && req.body.front() == '{') {
+          body = json::parse(req.body);
+        } else if (is_multipart(req)) {
+          const auto mp = tela::serve::MultipartForm::parse(req.header("Content-Type"), req.body);
+          if (!mp.ok) throw std::runtime_error(mp.error);
+          for (const auto& part : mp.form.parts()) {
+            if (part.name == "frames") {
+              int fv_int = 4;
+              if (!vk_flags::read_integer(part.bytes(), fv_int)) throw std::runtime_error("invalid integer for 'frames'");
+              body["frames"] = fv_int;
+            } else {
+              body[part.name] = std::string(part.bytes());
+            }
+          }
+        }
+        VideoJob job;
+        job.id = "vid_" + std::to_string(state.id_seq.fetch_add(1));
+        job.prompt = body.value("prompt", "");
+        job.model = body.value("model", "");
+        if (!job.model.empty()) (void)state.resolve_ckpt(job.model);
+        job.preview_opt = parse_http_preview_field(body);
+        if (body.contains("size") && body["size"].is_string()) {
+          std::tie(job.width, job.height) = vk_flags::parse_size_spec(body["size"].get<std::string>());
+        } else {
+          job.width = body.value("width", 64);
+          job.height = body.value("height", 64);
+        }
+        if (body.contains("seconds") && body["seconds"].is_number()) {
+          job.frames = vk_flags::seconds_to_h3_frames(body["seconds"].get<double>());
+        } else {
+          job.frames = body.value("frames", 4);
+        }
+        job.steps = body.value("steps", 4);
+        job.seed = body.value("seed", std::uint64_t{42});
+        job.cfg = body.value("cfg", 1.0f);
+        job.created_at = unix_ts();
+        job.output_path = state.work_dir / (job.id + ".mp4");
+        job.preview_path = state.work_dir / (job.id + "_preview.png");
+        {
+          std::lock_guard<std::mutex> jlk(state.jobs_mu);
+          state.evict_expired_locked();
+          if (int(state.queue.size()) >= state.max_queue) {
+            write_json(res, 429, {{"error", {{"message", "video queue is full"}}}}, state.cors_origin);
+            return res;
+          }
+          state.job_order.push_back(job.id);
+          state.jobs[job.id] = job;
+          state.queue.push_back(job.id);
+        }
+        state.jobs_cv.notify_one();
+        res.set_header("openai-poll-after-ms", "1000");
+        write_json(res, 202, job.to_json(), state.cors_origin);
+      } catch (const std::exception& e) {
+        write_json(res, 400, {{"error", {{"message", e.what()}}}}, state.cors_origin);
+      }
+      return res;
+    }
+    if (method == "GET" && match_segment(path, "/v1/videos/", "/content", seg_id)) {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      VideoJob snap;
+      {
+        std::lock_guard<std::mutex> jlk(state.jobs_mu);
+        auto it = state.jobs.find(seg_id);
+        if (it == state.jobs.end()) {
+          write_json(res, 404, {{"error", {{"message", "video job not found"}}}}, state.cors_origin);
+          return res;
+        }
+        snap = it->second;
+      }
+      if (snap.status == "failed") {
+        write_json(res, 400, {{"error", {{"code", "video_failed"}, {"message", snap.error}}}}, state.cors_origin);
+        return res;
+      }
+      if (snap.status != "completed" || !fs::exists(snap.output_path)) {
+        write_json(res, 409, {{"error", {{"message", "video job not yet completed"}}}}, state.cors_origin);
+        return res;
+      }
+      std::ifstream in(snap.output_path, std::ios::binary);
+      std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      add_cors(res, state.cors_origin);
+      res.status = 200;
+      res.content_type = "video/mp4";
+      res.body = std::move(bytes);
+      return res;
+    }
+    if (method == "GET" && match_segment(path, "/v1/videos/", "/preview", seg_id)) {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      fs::path ppath;
+      {
+        std::lock_guard<std::mutex> jlk(state.jobs_mu);
+        auto it = state.jobs.find(seg_id);
+        if (it == state.jobs.end() || it->second.status != "in_progress" || it->second.preview_path.empty()) {
+          write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
+          return res;
+        }
+        ppath = it->second.preview_path;
+      }
+      std::error_code ec;
+      if (!fs::is_regular_file(ppath, ec) || ec) {
+        write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
+        return res;
+      }
+      std::ifstream in(ppath, std::ios::binary);
+      if (!in) {
+        write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
+        return res;
+      }
+      std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      add_cors(res, state.cors_origin);
+      res.status = 200;
+      res.content_type = "image/png";
+      res.body = std::move(bytes);
+      return res;
+    }
+    if (method == "GET" && match_segment(path, "/v1/videos/", "/events", seg_id)) {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      VideoJob snap;
+      {
+        std::unique_lock<std::mutex> lk(state.jobs_mu);
+        auto it = state.jobs.find(seg_id);
+        if (it == state.jobs.end()) {
+          write_json(res, 404, {{"error", {{"message", "video job not found"}}}}, state.cors_origin);
+          return res;
+        }
+        state.jobs_cv.wait_for(lk, std::chrono::seconds(30), [&]() {
+          auto j = state.jobs.find(seg_id);
+          return state.stopping || j == state.jobs.end() || j->second.status == "completed" ||
+                 j->second.status == "failed";
+        });
+        if (auto j = state.jobs.find(seg_id); j != state.jobs.end()) snap = j->second;
+      }
+      const std::string ev =
+          (snap.status == "completed") ? "completed" : (snap.status == "failed" ? "failed" : "progress");
+      add_cors(res, state.cors_origin);
+      res.status = 200;
+      res.content_type = "text/event-stream";
+      res.body = "event: " + ev + "\ndata: " + snap.to_json().dump() + "\n\n";
+      return res;
+    }
+    if (method == "POST" && match_segment(path, "/v1/videos/", "/remix", seg_id)) {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      try {
+        const json body = json::parse(req.body);
+        VideoJob src_job;
+        {
+          std::lock_guard<std::mutex> jlk(state.jobs_mu);
+          auto it = state.jobs.find(seg_id);
+          if (it == state.jobs.end()) {
+            write_json(res, 404, {{"error", {{"message", "source video job not found"}}}}, state.cors_origin);
+            return res;
+          }
+          if (it->second.status != "completed") {
+            write_json(res, 409, {{"error", {{"message", "source video job is not completed"}}}}, state.cors_origin);
+            return res;
+          }
+          src_job = it->second;
+        }
+        VideoJob job = src_job;
+        job.id = "vid_" + std::to_string(state.id_seq.fetch_add(1));
+        job.status = "queued";
+        job.progress = 0;
+        job.error.clear();
+        job.remixed_from = seg_id;
+        job.prompt = body.value("prompt", src_job.prompt);
+        job.seed = body.value("seed", src_job.seed + 1u);
+        if (body.contains("preview")) job.preview_opt = parse_http_preview_field(body);
+        job.created_at = unix_ts();
+        job.completed_at = 0;
+        job.output_path = state.work_dir / (job.id + ".mp4");
+        job.preview_path = state.work_dir / (job.id + "_preview.png");
+        {
+          std::lock_guard<std::mutex> jlk(state.jobs_mu);
+          state.evict_expired_locked();
+          if (int(state.queue.size()) >= state.max_queue) {
+            write_json(res, 429, {{"error", {{"message", "video queue is full"}}}}, state.cors_origin);
+            return res;
+          }
+          state.job_order.push_back(job.id);
+          state.jobs[job.id] = job;
+          state.queue.push_back(job.id);
+        }
+        state.jobs_cv.notify_one();
+        write_json(res, 202, job.to_json(), state.cors_origin);
+      } catch (const std::exception& e) {
+        write_json(res, 400, {{"error", {{"message", e.what()}}}}, state.cors_origin);
+      }
+      return res;
+    }
+    if (method == "GET" && match_segment(path, "/v1/videos/", "", seg_id)) {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      std::lock_guard<std::mutex> jlk(state.jobs_mu);
+      auto it = state.jobs.find(seg_id);
+      if (it == state.jobs.end()) {
+        write_json(res, 404, {{"error", {{"message", "video job not found"}}}}, state.cors_origin);
+        return res;
+      }
+      if (it->second.status == "queued" || it->second.status == "in_progress") {
+        res.set_header("openai-poll-after-ms", "1000");
+      }
+      write_json(res, 200, it->second.to_json(), state.cors_origin);
+      return res;
+    }
+    if (method == "DELETE" && match_segment(path, "/v1/videos/", "", seg_id)) {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      fs::path rm_path, rm_preview;
+      {
+        std::lock_guard<std::mutex> jlk(state.jobs_mu);
+        auto it = state.jobs.find(seg_id);
+        if (it == state.jobs.end()) {
+          write_json(res, 404, {{"error", {{"message", "video job not found"}}}}, state.cors_origin);
+          return res;
+        }
+        if (it->second.status == "in_progress") {
+          write_json(res, 409, {{"error", {{"message", "cannot delete in-progress job"}}}}, state.cors_origin);
+          return res;
+        }
+        rm_path = it->second.output_path;
+        rm_preview = it->second.preview_path;
+        state.jobs.erase(it);
+        std::erase(state.job_order, seg_id);
+        std::erase(state.queue, seg_id);
+      }
+      std::error_code ec;
+      if (!rm_path.empty()) fs::remove(rm_path, ec);
+      if (!rm_preview.empty()) fs::remove(rm_preview, ec);
+      write_json(res, 200, {{"id", seg_id}, {"object", "video.deleted"}, {"deleted", true}}, state.cors_origin);
+      return res;
+    }
+    if (method == "POST" && path == "/v1/encode") {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      try {
+        const json body = json::parse(req.body);
+        if (!body.contains("tokens") || !body["tokens"].is_array() || body["tokens"].empty()) {
+          write_json(res, 400, {{"error", "missing non-empty 'tokens' integer array"}}, state.cors_origin);
+          return res;
+        }
+        std::vector<std::int32_t> ids;
+        ids.reserve(body["tokens"].size());
+        for (const auto& t : body["tokens"]) ids.push_back(t.get<std::int32_t>());
+        const bool kv_flag = body.value("kv_cache", false);
+        const bool ret_vals = body.value("return_values", false);
+
+        fs::path ckpt = state.checkpoint;
+        if (body.contains("checkpoint")) {
+          ckpt = parse::path_from_utf8(body["checkpoint"].get<std::string>());
+          if (!require_allowed_local_path(state, ckpt, res)) return res;
+        }
+        if (ckpt.empty()) {
+          write_json(res, 400, {{"error", "no checkpoint loaded; pass --checkpoint or JSON 'checkpoint'"}},
+                     state.cors_origin);
+          return res;
+        }
+        std::lock_guard<std::mutex> lk(state.mu);
+        const std::string qfmt = body.value("quant", state.quant);
+        const int gsz = body.value("group_size", state.group_size);
+        state.ensure_loaded(ckpt, qfmt, gsz);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<BF16> out;
+        if (kv_flag) {
+          vk_nn::KVCache kv(*state.ctx, state.encoder->config().layers, static_cast<int>(ids.size()),
+                            state.encoder->config().kv_heads, state.encoder->config().head_dim);
+          out = state.encoder->encode(*state.ctx, *state.ops, ids, &kv);
+        } else {
+          out = state.encoder->encode(*state.ctx, *state.ops, ids);
+        }
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        double sum = 0.0, sq = 0.0;
+        for (BF16 v : out) {
+          const double f = double(host_dtype::bf16_to_float(v));
+          sum += f;
+          sq += f * f;
+        }
+        json reply = {{"ok", true}, {"backend", "vulkan"}, {"model", "qwen3vl_vk"}, {"seq_len", ids.size()},
+                      {"hidden", state.encoder->config().hidden}, {"dtype", "bf16"}, {"elapsed_ms", elapsed_ms},
+                      {"mean", out.empty() ? 0.0 : (sum / double(out.size()))}, {"norm_l2", std::sqrt(sq)}};
+        if (ret_vals) {
+          json arr = json::array();
+          for (BF16 v : out) arr.push_back(host_dtype::bf16_to_float(v));
+          reply["hidden_states"] = std::move(arr);
+        }
+        write_json(res, 200, reply, state.cors_origin);
+      } catch (const std::exception& e) {
+        write_json(res, 500, {{"error", e.what()}}, state.cors_origin);
+      }
+      return res;
+    }
+    if (method == "POST" && path == "/v1/quantize") {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      try {
+        const json body = json::parse(req.body);
+        const fs::path in_p = parse::path_from_utf8(body.at("in").get<std::string>());
+        const fs::path out_p = parse::path_from_utf8(body.at("out").get<std::string>());
+        if (!require_allowed_local_path(state, in_p, res)) return res;
+        if (!require_allowed_local_path(state, out_p, res)) return res;
+        const std::string fmt = body.value("format", "int8");
+        const int gsz = body.value("group_size", 32);
+        const QuantizeSummary s = quantize_checkpoint(in_p, out_p, fmt, gsz);
+        write_json(res, 200,
+                   {{"ok", true}, {"output", s.output.string()}, {"format", s.format},
+                    {"quantized_tensors", s.quantized_tensors}, {"copied_tensors", s.copied_tensors},
+                    {"input_bytes", s.input_bytes}, {"output_bytes", s.output_bytes}},
+                   state.cors_origin);
+      } catch (const std::exception& e) {
+        write_json(res, 400, {{"error", e.what()}}, state.cors_origin);
+      }
+      return res;
+    }
+    if (method == "POST" && path == "/free") {
+      ++state.req_total;
+      if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return res; }
+      std::lock_guard<std::mutex> lk(state.mu);
+      state.free_vram();
+      write_json(res, 200, {{"ok", true}, {"freed", true}}, state.cors_origin);
+      return res;
+    }
+    if (method == "POST" && path == "/v1/render") {
+      handle_direct_render(req, res, false);
+      return res;
+    }
+    if (method == "POST" && path == "/render") {
+      handle_direct_render(req, res, true);
+      return res;
+    }
+    write_json(res, 404, {{"error", {{"message", "not found"}}}}, state.cors_origin);
+    return res;
+  };
+
+  struct VkRoutes final : public seppia::serve::HttpRoutes {
+    decltype(dispatch_request)& dispatch;
+    explicit VkRoutes(decltype(dispatch_request)& fn) : dispatch(fn) {}
+    bool is_fast(const seppia::serve::HttpRequest&) const noexcept override { return false; }
+    seppia::serve::HttpResponse on_fast(const seppia::serve::HttpRequest& req) override { return dispatch(req); }
+    void on_async(seppia::serve::HttpRequest req, seppia::serve::AsyncResponseHandle handle) override {
+      handle.send(dispatch(req));
+    }
+  } routes{dispatch_request};
+
+  seppia::serve::AsyncServerOptions srv_opts;
+  srv_opts.max_body_bytes = static_cast<std::size_t>(max_body_mb) << 20u;
+  srv_opts.parse_threads = 4;
+  seppia::serve::AsyncServer svr(srv_opts, routes);
 
   g_stop_requested.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
-  int bound_port = port;
-  if (port == 0) {
-    bound_port = svr.bind_to_any_port(host);
-    if (bound_port <= 0) {
-      throw std::runtime_error("serve: failed to bind " + host + ":0");
-    }
-  } else if (!svr.bind_to_port(host, port)) {
+  if (!svr.bind(host, port)) {
     throw std::runtime_error("serve: failed to bind " + host + ":" + std::to_string(port));
   }
+  const int bound_port = svr.port();
   std::atomic<bool> listen_done{false};
   std::thread signal_watcher([&]() {
     while (!listen_done.load(std::memory_order_relaxed)) {
@@ -1487,10 +1542,10 @@ int run(const std::vector<std::string>& args) {
   } watcher_guard{listen_done, signal_watcher};
   std::printf("tela serve (vulkan) listening on http://%s:%d\n", host.c_str(), bound_port);
   std::fflush(stdout);
-  const bool ok = svr.listen_after_bind();
+  svr.run();
   listen_done.store(true, std::memory_order_relaxed);
   state.draining.store(true);
-  return ok ? 0 : 1;
+  return 0;
 }
 }
 

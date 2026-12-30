@@ -207,21 +207,93 @@ elseif(WIN32)
   target_link_libraries(tela_os_host PRIVATE shell32 ws2_32)
 endif()
 
-if(_tela_backend_resolved STREQUAL "vulkan")
-  add_library(tela_admission_host STATIC
-    src/core/admission.cpp
-    src/core/capacity_host.cpp
-  )
-  tela_apply_warnings(tela_admission_host)
-  target_include_directories(tela_admission_host PUBLIC src include)
+add_library(tela_seppia_serve STATIC
+  third_party/seppia_serve/core/os/net.cpp
+  third_party/seppia_serve/serve/task_pool.cpp
+  third_party/seppia_serve/serve/reactor.cpp
+)
+target_include_directories(tela_seppia_serve
+  PUBLIC ${PROJECT_SOURCE_DIR}/third_party/seppia_serve
+)
+target_compile_definitions(tela_seppia_serve PRIVATE SEPPIA_ENABLE_FAULT_INJECTION=0)
+target_link_libraries(tela_seppia_serve PUBLIC tela_os_host Threads::Threads)
+if(WIN32)
+  target_link_libraries(tela_seppia_serve PUBLIC ws2_32)
+endif()
+set_target_properties(tela_seppia_serve PROPERTIES CXX_VISIBILITY_PRESET hidden)
+tela_apply_warnings(tela_seppia_serve)
 
+add_library(tela_core_host STATIC
+  src/core/admission.cpp
+  src/core/capacity_host.cpp
+  src/core/fetch.cpp
+  src/core/log.cpp
+  src/core/os/fs.cpp
+  src/core/os/iommu.cpp
+  src/core/os/mem.cpp
+  src/core/os/nvml.cpp
+  src/core/perf.cpp
+  src/core/safetensors.cpp
+  src/core/spill_file.cpp
+  src/core/tier_plan.cpp
+)
+tela_apply_warnings(tela_core_host)
+target_include_directories(tela_core_host PUBLIC src include)
+target_include_directories(tela_core_host SYSTEM PRIVATE third_party)
+target_link_libraries(tela_core_host PUBLIC tela_os_host)
+
+add_library(seppia_weights_cpu STATIC
+  third_party/seppia/weights/format.cpp
+  third_party/seppia/weights/repack_moe.cpp
+  third_party/seppia/weights/repack_mxfp4.cpp
+  third_party/seppia/weights/nvfp4_reorder.cpp
+  third_party/seppia/weights/io/gguf.cpp
+)
+target_include_directories(seppia_weights_cpu BEFORE PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
+  ${PROJECT_SOURCE_DIR}/third_party/seppia
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+)
+target_include_directories(seppia_weights_cpu SYSTEM
+  INTERFACE
+    ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+    ${PROJECT_SOURCE_DIR}/third_party/seppia/shim/public
+    $<IF:$<BOOL:$<TARGET_PROPERTY:SEPPIA_INTERNAL_TARGET>>,${PROJECT_SOURCE_DIR}/third_party/seppia/include,${PROJECT_SOURCE_DIR}/third_party/seppia>
+  PRIVATE ${PROJECT_SOURCE_DIR}/third_party
+)
+target_link_libraries(seppia_weights_cpu PUBLIC tela_core_host)
+set_target_properties(seppia_weights_cpu PROPERTIES CXX_VISIBILITY_PRESET hidden SEPPIA_INTERNAL_TARGET TRUE)
+tela_apply_warnings(seppia_weights_cpu)
+
+add_library(tela_seppia_text STATIC
+  third_party/seppia/text/unicode.cpp
+  third_party/seppia/text/pretokenize.cpp
+  third_party/seppia/text/tokenizer.cpp
+)
+target_compile_definitions(tela_seppia_text PRIVATE SEPPIA_TEXT_NO_LOADER)
+target_include_directories(tela_seppia_text BEFORE PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
+  ${PROJECT_SOURCE_DIR}/third_party/seppia
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+)
+target_include_directories(tela_seppia_text SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(tela_seppia_text PUBLIC seppia_weights_cpu PRIVATE tela_utf8proc)
+set_target_properties(tela_seppia_text PROPERTIES CXX_VISIBILITY_PRESET hidden SEPPIA_INTERNAL_TARGET TRUE)
+tela_apply_warnings(tela_seppia_text)
+if(MSVC)
+  target_compile_options(tela_seppia_text PRIVATE /wd4505)
+else()
+  target_compile_options(tela_seppia_text PRIVATE -Wno-unused-function -Wno-unused-const-variable)
+endif()
+
+if(_tela_backend_resolved STREQUAL "vulkan")
   add_library(tela_memory_plan_host STATIC
     src/gpu/memory_plan.cpp
   )
   tela_apply_warnings(tela_memory_plan_host)
   target_include_directories(tela_memory_plan_host PUBLIC src include)
   target_compile_definitions(tela_memory_plan_host PRIVATE TELA_BACKEND_VULKAN=1)
-  target_link_libraries(tela_memory_plan_host PUBLIC tela_admission_host)
+  target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host)
   find_package(Vulkan REQUIRED)
   find_program(TELA_GLSLC NAMES glslc)
   find_program(TELA_GLSLANG NAMES glslangValidator)
@@ -457,35 +529,30 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   message(STATUS "tela vulkan cooperative matrix INT8 shader: ${_vk_coop_i8_enabled}")
 
   add_library(tela_vk_core STATIC
-    src/core/fetch.cpp
-    src/core/log.cpp
-    src/core/os/fs.cpp
-    src/core/os/iommu.cpp
-    src/core/os/mem.cpp
-    src/core/safetensors.cpp
     src/core/vk.cpp
     src/engine/banner.cpp
   )
   target_include_directories(tela_vk_core PUBLIC src include)
   target_include_directories(tela_vk_core SYSTEM PRIVATE third_party)
-  target_link_libraries(tela_vk_core PUBLIC tela_os_host tela_admission_host Vulkan::Vulkan Threads::Threads)
+  target_link_libraries(tela_vk_core PUBLIC tela_core_host Vulkan::Vulkan Threads::Threads)
   if(UNIX AND NOT APPLE)
     target_link_libraries(tela_vk_core PRIVATE ${CMAKE_DL_LIBS})
   elseif(WIN32)
     target_link_libraries(tela_vk_core PRIVATE shell32)
   endif()
   target_compile_definitions(tela_vk_core PUBLIC TELA_BACKEND_VULKAN=1)
-  target_compile_definitions(tela_memory_plan_host PRIVATE TELA_BACKEND_VULKAN=1)
   tela_apply_warnings(tela_vk_core)
 
   add_library(tela_vk_kernels STATIC
     src/kernels/vk/ops.cpp
     src/lora/vk.cpp
     src/nn/vk.cpp
+    src/models/common/checkpoint.cpp
     src/models/common/dial.cpp
     src/models/common/guidance_vk.cpp
     src/models/common/resample.cpp
     src/models/common/sampler_vk.cpp
+    src/models/common/tokenizer_io.cpp
     src/models/common/window_prompt.cpp
     src/models/qwen3vl/vk.cpp
     src/models/diffusion_vk.cpp
@@ -506,7 +573,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   )
   target_include_directories(tela_vk_kernels PRIVATE "${_vk_gen_dir}")
   target_include_directories(tela_vk_kernels SYSTEM PRIVATE third_party)
-  target_link_libraries(tela_vk_kernels PUBLIC tela_vk_core tela_text)
+  target_link_libraries(tela_vk_kernels PUBLIC tela_vk_core tela_seppia_text seppia_weights_cpu)
   if(_vk_coop_enabled)
     target_compile_definitions(tela_vk_kernels PRIVATE TELA_VK_HAVE_COOP_MAT=1)
   endif()
@@ -524,18 +591,18 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     apps/tela/vk/refmod.cpp
     apps/tela/vk/render.cpp
     apps/tela/vk/serve.cpp
-    src/core/perf.cpp
     src/engine/inpaint.cpp
     src/engine/media.cpp
     src/engine/media/png.cpp
     src/engine/media/stream.cpp
     src/models/common/fit.cpp
+    src/serve/multipart.cpp
   )
   set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
   target_include_directories(tela-cli PRIVATE "${PROJECT_SOURCE_DIR}/apps/tela")
-  target_include_directories(tela-cli SYSTEM PRIVATE third_party "${PROJECT_SOURCE_DIR}/third_party/cpp-httplib")
+  target_include_directories(tela-cli SYSTEM PRIVATE third_party)
   target_compile_definitions(tela-cli PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
-  target_link_libraries(tela-cli PRIVATE tela_vk_kernels tela_vk_core tela_memory_plan_host Threads::Threads)
+  target_link_libraries(tela-cli PRIVATE tela_vk_kernels tela_vk_core tela_memory_plan_host tela_seppia_serve Threads::Threads)
   if(WIN32)
     target_link_libraries(tela-cli PRIVATE ws2_32 crypt32)
   endif()
@@ -599,9 +666,9 @@ if(_tela_backend_resolved STREQUAL "vulkan")
 
     add_executable(test_vk_cli_parity tests/vk/vk_cli_parity.cpp)
     target_include_directories(test_vk_cli_parity PRIVATE "${PROJECT_SOURCE_DIR}/apps/tela")
-    target_include_directories(test_vk_cli_parity SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party" "${PROJECT_SOURCE_DIR}/third_party/cpp-httplib")
+    target_include_directories(test_vk_cli_parity SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party")
     target_compile_definitions(test_vk_cli_parity PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
-    target_link_libraries(test_vk_cli_parity PRIVATE tela_vk_kernels tela_vk_core)
+    target_link_libraries(test_vk_cli_parity PRIVATE tela_vk_kernels tela_vk_core tela_seppia_serve)
     tela_apply_warnings(test_vk_cli_parity)
     add_test(NAME vk_cli_parity COMMAND test_vk_cli_parity $<TARGET_FILE:tela-cli>)
     set_tests_properties(vk_cli_parity PROPERTIES LABELS "vk;cpu" TIMEOUT 60)
@@ -656,85 +723,6 @@ if(TELA_ENABLE_CUDA)
   file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/tela_cuda_archs.h"
        CONTENT "#pragma once\n#define TELA_CUDA_ARCHITECTURES_STR \"@_tela_cuda_archs_str@\"\n"
        @ONLY)
-endif()
-
-add_library(tela_seppia_serve STATIC
-  third_party/seppia_serve/core/os/net.cpp
-  third_party/seppia_serve/serve/task_pool.cpp
-  third_party/seppia_serve/serve/reactor.cpp
-)
-target_include_directories(tela_seppia_serve
-  PUBLIC ${PROJECT_SOURCE_DIR}/third_party/seppia_serve
-)
-target_compile_definitions(tela_seppia_serve PRIVATE SEPPIA_ENABLE_FAULT_INJECTION=0)
-target_link_libraries(tela_seppia_serve PUBLIC tela_os_host Threads::Threads)
-if(WIN32)
-  target_link_libraries(tela_seppia_serve PUBLIC ws2_32)
-endif()
-set_target_properties(tela_seppia_serve PROPERTIES CXX_VISIBILITY_PRESET hidden)
-tela_apply_warnings(tela_seppia_serve)
-
-add_library(tela_core_host STATIC
-  src/core/admission.cpp
-  src/core/capacity_host.cpp
-  src/core/fetch.cpp
-  src/core/log.cpp
-  src/core/os/fs.cpp
-  src/core/os/iommu.cpp
-  src/core/os/mem.cpp
-  src/core/os/nvml.cpp
-  src/core/perf.cpp
-  src/core/safetensors.cpp
-  src/core/spill_file.cpp
-  src/core/tier_plan.cpp
-)
-tela_apply_warnings(tela_core_host)
-target_include_directories(tela_core_host PUBLIC src include)
-target_include_directories(tela_core_host SYSTEM PRIVATE third_party)
-target_link_libraries(tela_core_host PUBLIC tela_os_host)
-
-add_library(seppia_weights_cpu STATIC
-  third_party/seppia/weights/format.cpp
-  third_party/seppia/weights/repack_moe.cpp
-  third_party/seppia/weights/repack_mxfp4.cpp
-  third_party/seppia/weights/nvfp4_reorder.cpp
-  third_party/seppia/weights/io/gguf.cpp
-)
-target_include_directories(seppia_weights_cpu BEFORE PRIVATE
-  ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
-  ${PROJECT_SOURCE_DIR}/third_party/seppia
-  ${PROJECT_SOURCE_DIR}/third_party/seppia/include
-)
-target_include_directories(seppia_weights_cpu SYSTEM
-  INTERFACE
-    ${PROJECT_SOURCE_DIR}/third_party/seppia/include
-    ${PROJECT_SOURCE_DIR}/third_party/seppia/shim/public
-    $<IF:$<BOOL:$<TARGET_PROPERTY:SEPPIA_INTERNAL_TARGET>>,${PROJECT_SOURCE_DIR}/third_party/seppia/include,${PROJECT_SOURCE_DIR}/third_party/seppia>
-  PRIVATE ${PROJECT_SOURCE_DIR}/third_party
-)
-target_link_libraries(seppia_weights_cpu PUBLIC tela_core_host)
-set_target_properties(seppia_weights_cpu PROPERTIES CXX_VISIBILITY_PRESET hidden SEPPIA_INTERNAL_TARGET TRUE)
-tela_apply_warnings(seppia_weights_cpu)
-
-add_library(tela_seppia_text STATIC
-  third_party/seppia/text/unicode.cpp
-  third_party/seppia/text/pretokenize.cpp
-  third_party/seppia/text/tokenizer.cpp
-)
-target_compile_definitions(tela_seppia_text PRIVATE SEPPIA_TEXT_NO_LOADER)
-target_include_directories(tela_seppia_text BEFORE PRIVATE
-  ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
-  ${PROJECT_SOURCE_DIR}/third_party/seppia
-  ${PROJECT_SOURCE_DIR}/third_party/seppia/include
-)
-target_include_directories(tela_seppia_text SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
-target_link_libraries(tela_seppia_text PUBLIC seppia_weights_cpu PRIVATE tela_utf8proc)
-set_target_properties(tela_seppia_text PROPERTIES CXX_VISIBILITY_PRESET hidden SEPPIA_INTERNAL_TARGET TRUE)
-tela_apply_warnings(tela_seppia_text)
-if(MSVC)
-  target_compile_options(tela_seppia_text PRIVATE /wd4505)
-else()
-  target_compile_options(tela_seppia_text PRIVATE -Wno-unused-function -Wno-unused-const-variable)
 endif()
 
 add_library(tela_types_host STATIC
