@@ -1,0 +1,154 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : require
+
+// Native BF16 GEMM for Intel XMX (Xe2): 8x16 * 16x16 -> 8x16 F32, subgroup 16, K % 8 == 0, N even.
+// 256x128 per workgroup (512 threads = 32 subgroups = 100% Xe-core thread occupancy), 32x32 per subgroup.
+// BK=32 BF16 (64 bytes = 4 uvec4) double-buffered in 48 KB SLM (1 barrier/tile, 0 spills, no FP16 overflow).
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { uvec4 a_v4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { uvec4 b_v4[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufBias { uint bias_words[]; };
+layout(set = 0, binding = 3, std430) buffer BufC { uint c_words[]; };
+
+layout(push_constant) uniform Push {
+  uint m;
+  uint n;
+  uint k;
+  uint flags; // bit 0: bias, bit 1: add_out (c += alpha * A*B^T)
+  float alpha;
+} pc;
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
+#define MATB coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ROWS gl_CooperativeMatrixLayoutRowMajor
+#define COLS gl_CooperativeMatrixLayoutColumnMajor
+
+const uint BK_V4 = 4u;  // 32 BF16 = 64 bytes = 4 uvec4 per row
+
+shared uvec4 s_a[2][256u * BK_V4];  // 32 KB (s_a[0] reused in epilogue: 32 sg * 32 uvec4)
+shared uvec4 s_b[2][128u * BK_V4];  // 16 KB (48 KB total SLM)
+
+float read_bf16_bias(uint idx) {
+  uint word = bias_words[idx >> 1u];
+  return uintBitsToFloat((((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u)) << 16u);
+}
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return (u >> 16u) | 0x0040u;
+  return (u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u;
+}
+
+void store_tile(ACC acc, uint slot, uint row, uint col) {
+  uint base = slot * 32u;
+  coopMatStore(acc, s_a[0], base, 4u, ROWS);
+  subgroupBarrier();
+  for (uint idx = gl_SubgroupInvocationID; idx < 64u; idx += 16u) {
+    uint r = idx >> 3u, cp = (idx & 7u) * 2u, gr = row + r, gc = col + cp;
+    if (gr < pc.m && gc < pc.n) {
+      uvec4 v = s_a[0][base + r * 4u + (cp >> 2u)];
+      float v0 = uintBitsToFloat(((cp & 2u) == 0u) ? v.x : v.z);
+      float v1 = uintBitsToFloat(((cp & 2u) == 0u) ? v.y : v.w);
+      if ((pc.flags & 2u) != 0u) {
+        uint old = c_words[gr * (pc.n >> 1u) + (gc >> 1u)];
+        v0 = uintBitsToFloat((old & 0xFFFFu) << 16u) + pc.alpha * v0;
+        v1 = uintBitsToFloat(old & 0xFFFF0000u) + pc.alpha * v1;
+      } else {
+        v0 *= pc.alpha;
+        v1 *= pc.alpha;
+      }
+      if ((pc.flags & 1u) != 0u) {
+        v0 += read_bf16_bias(gc);
+        v1 += read_bf16_bias(gc + 1u);
+      }
+      c_words[gr * (pc.n >> 1u) + (gc >> 1u)] = f32_to_bf16_bits(v0) | (f32_to_bf16_bits(v1) << 16u);
+    }
+  }
+  subgroupBarrier();
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint slot = gl_SubgroupID;
+
+  uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
+  uint num_n = gl_NumWorkGroups.x, num_m = gl_NumWorkGroups.y;
+  uint grp_m = 8u;
+  uint lin = gy * num_n + gx;
+  uint tile_per_grp = grp_m * num_n;
+  uint grp_id = lin / tile_per_grp;
+  uint first_m = grp_id * grp_m;
+  uint cur_gm = min(num_m - first_m, grp_m);
+  uint in_grp = lin - grp_id * tile_per_grp;
+  uint bm = first_m + (in_grp % cur_gm);
+  uint bn = in_grp / cur_gm;
+
+  uint wg_m = bm * 256u;
+  uint wg_n = bn * 128u;
+  uint sg_m = (slot >> 2u) * 32u;
+  uint sg_n = (slot & 3u) * 32u;
+  uint kv = pc.k >> 3u;  // number of uvec4 (8 BF16 each) along K
+
+  ACC c00 = ACC(0.0), c01 = ACC(0.0), c10 = ACC(0.0), c11 = ACC(0.0);
+  ACC c20 = ACC(0.0), c21 = ACC(0.0), c30 = ACC(0.0), c31 = ACC(0.0);
+
+  uint lr = tid >> 2u, lc = tid & 3u;
+  uint ra0 = wg_m + lr, ra1 = ra0 + 128u;
+  uint rb0 = wg_n + lr;
+  bool ok_a0 = ra0 < pc.m, ok_a1 = ra1 < pc.m, ok_b0 = rb0 < pc.n;
+  uint a_off0 = ra0 * kv + lc, a_off1 = ra1 * kv + lc, b_off0 = rb0 * kv + lc;
+
+  {
+    bool ok_k = lc < kv;
+    s_a[0][tid]        = (ok_a0 && ok_k) ? a_v4[a_off0] : uvec4(0u);
+    s_a[0][tid + 512u] = (ok_a1 && ok_k) ? a_v4[a_off1] : uvec4(0u);
+    s_b[0][tid]        = (ok_b0 && ok_k) ? b_v4[b_off0] : uvec4(0u);
+  }
+  barrier();
+
+  uint stage = 0u;
+  for (uint kk = 0u; kk < kv; kk += BK_V4) {
+    uint next_kk = kk + BK_V4;
+    uint nxt = stage ^ 1u;
+
+    [[dont_unroll]] for (uint ks = 0u; ks < 4u; ks += 2u) {
+      MATA a0, a1, a2, a3;
+      MATB b0, b1;
+      coopMatLoad(a0, s_a[stage], (sg_m + 0u) * BK_V4 + ks, BK_V4, ROWS);
+      coopMatLoad(a1, s_a[stage], (sg_m + 8u) * BK_V4 + ks, BK_V4, ROWS);
+      coopMatLoad(a2, s_a[stage], (sg_m + 16u) * BK_V4 + ks, BK_V4, ROWS);
+      coopMatLoad(a3, s_a[stage], (sg_m + 24u) * BK_V4 + ks, BK_V4, ROWS);
+      coopMatLoad(b0, s_b[stage], (sg_n + 0u) * BK_V4 + ks, BK_V4, COLS);
+      c00 = coopMatMulAdd(a0, b0, c00);
+      c10 = coopMatMulAdd(a1, b0, c10);
+      c20 = coopMatMulAdd(a2, b0, c20);
+      c30 = coopMatMulAdd(a3, b0, c30);
+      coopMatLoad(b1, s_b[stage], (sg_n + 16u) * BK_V4 + ks, BK_V4, COLS);
+      c01 = coopMatMulAdd(a0, b1, c01);
+      c11 = coopMatMulAdd(a1, b1, c11);
+      c21 = coopMatMulAdd(a2, b1, c21);
+      c31 = coopMatMulAdd(a3, b1, c31);
+    }
+    if (next_kk < kv) {
+      bool ok_k = (next_kk + lc) < kv;
+      s_a[nxt][tid]        = (ok_a0 && ok_k) ? a_v4[a_off0 + next_kk] : uvec4(0u);
+      s_a[nxt][tid + 512u] = (ok_a1 && ok_k) ? a_v4[a_off1 + next_kk] : uvec4(0u);
+      s_b[nxt][tid]        = (ok_b0 && ok_k) ? b_v4[b_off0 + next_kk] : uvec4(0u);
+    }
+    barrier();
+    stage = nxt;
+  }
+
+  uint row = wg_m + sg_m, col = wg_n + sg_n;
+  if (row >= pc.m || col >= pc.n) return;
+  store_tile(c00, slot, row + 0u, col + 0u);  store_tile(c01, slot, row + 0u, col + 16u);
+  store_tile(c10, slot, row + 8u, col + 0u);  store_tile(c11, slot, row + 8u, col + 16u);
+  store_tile(c20, slot, row + 16u, col + 0u); store_tile(c21, slot, row + 16u, col + 16u);
+  store_tile(c30, slot, row + 24u, col + 0u); store_tile(c31, slot, row + 24u, col + 16u);
+}

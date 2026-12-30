@@ -72,6 +72,11 @@
 #include "vk_gemm_w4a4_i8_coop_spv.h"
 #include "vk_gemm_w4a8_coop_spv.h"
 #include "vk_gemm_w8a8_coop_spv.h"
+#include "vk_gemm_w8a8_xmx_spv.h"
+#include "vk_gemm_bf16_xmx_spv.h"
+#include "vk_attn_bf16_xmx_d128_spv.h"
+#include "vk_attn_bf16_xmx_d64_spv.h"
+#include "vk_attn_spark_xmx_d128_spv.h"
 #endif
 
 #include <algorithm>
@@ -477,6 +482,13 @@ Kernels::Kernels(vk::Context& ctx)
   const std::string env_i8 = os::env_var("TELA_VK_ATTN_INT8");
   if (env_i8 == "0" || env_i8 == "false" || env_i8 == "off") use_attn_int8_ = false;
   else if (env_i8 == "1" || env_i8 == "true" || env_i8 == "on") use_attn_int8_ = has_coop_mat_int8_;
+  has_xmx_bf16_ = ctx.info().coop_mat_enabled && ctx.info().has_coop_mat_bf16_xmx && ctx.info().subgroup_size_control_enabled &&
+                  ctx.info().min_subgroup_size <= 16u && ctx.info().max_subgroup_size >= 16u &&
+                  ctx.info().max_shared_mem_bytes >= 49152u;
+  has_xmx_int8_ = ctx.info().coop_mat_enabled && ctx.info().has_coop_mat_int8_xmx && ctx.info().has_int8 &&
+                  ctx.info().has_storage_8bit && ctx.info().subgroup_size_control_enabled &&
+                  ctx.info().min_subgroup_size <= 16u && ctx.info().max_subgroup_size >= 16u &&
+                  ctx.info().max_shared_mem_bytes >= 49152u;
 #endif
 }
 
@@ -516,10 +528,12 @@ void Kernels::record_quant_act_i8(vk::Batch& batch, vk::BufferBinding x_bf16, vk
   require_bytes(x_bf16, std::size_t(rows) * std::size_t(cols) * sizeof(std::uint16_t), "quant_act_i8", "x");
   require_bytes(out_i8, std::size_t(rows) * std::size_t(cols), "quant_act_i8", "out_i8");
   require_bytes(out_scale, std::size_t(rows) * sizeof(float), "quant_act_i8", "out_scale");
-  auto& pipe = ensure_pipeline(quant_act_i8_, vk_shaders::k_quant_act_i8_spv, 3, sizeof(QuantActI8Push));
+  auto& pipe = ensure_pipeline(quant_act_i8_, vk_shaders::k_quant_act_i8_spv, 3, sizeof(QuantActI8Push),
+                               has_xmx_int8_ ? 16u : 0u);
   const QuantActI8Push pc{std::uint32_t(rows), std::uint32_t(cols), fuse_convrot256 ? 1u : 0u};
   const std::array<vk::BufferBinding, 3> bindings = {{x_bf16, out_i8, out_scale}};
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, fuse_convrot256 ? "quant_act_i8_convrot" : "quant_act_i8");
   pipe.record_dispatch(batch.cmd(), bindings, std::uint32_t(rows), 1u, 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -542,6 +556,7 @@ void Kernels::record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
     const GemmSkinnyPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), 0u, 0u, 1.0f, bias ? 1u : 0u};
     const std::array<vk::BufferBinding, 5> bindings = {{a, b, dummy_binding(), bias ? *bias : dummy_binding(), c}};
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_bf16_skinny");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), pairs_per_wg), std::uint32_t(m), 1u,
                          &pc, sizeof(pc), batch.bound_pipeline_cache());
     return;
@@ -549,11 +564,22 @@ void Kernels::record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
 
   const GemmBf16Push pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u, 1.0f};
   const std::array<vk::BufferBinding, 4> bindings = {{a, b, bias ? *bias : dummy_binding(), c}};
+#ifdef TELA_VK_HAVE_COOP_MAT_INT8
+  if (has_xmx_bf16_ && m >= 16 && n >= 16 && k >= 16 && (k % 8) == 0 && ((a.offset | b.offset) & 15u) == 0u) {
+    auto& pipe = ensure_pipeline(gemm_bf16_xmx_, vk_shaders::k_gemm_bf16_xmx_spv, 4, sizeof(GemmBf16Push), 16u);
+    batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_bf16_xmx");
+    pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
+                         div_up_u32(std::uint32_t(m), 256u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
+    return;
+  }
+#endif
 #ifdef TELA_VK_HAVE_COOP_MAT
   if (has_coop_mat_fp16_ && m >= 16 && n >= 16 && k >= 16) {
     auto& pipe = ensure_pipeline(gemm_bf16_coop_, vk_shaders::k_gemm_bf16_coop_spv, 4, sizeof(GemmBf16Push),
                                  ctx_->info().preferred_coop_subgroup_size);
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_bf16_coop");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
                          div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
     return;
@@ -561,6 +587,7 @@ void Kernels::record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
 #endif
   auto& pipe = ensure_pipeline(gemm_bf16_, vk_shaders::k_gemm_bf16_spv, 4, sizeof(GemmBf16Push));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "gemm_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 64u),
                        div_up_u32(std::uint32_t(m), 64u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
 }
@@ -582,6 +609,7 @@ void Kernels::record_gemm_bf16_add(vk::Batch& batch, vk::BufferBinding a, vk::Bu
     const GemmSkinnyPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), 0u, 0u, alpha, 2u};
     const std::array<vk::BufferBinding, 5> bindings = {{a, b, dummy_binding(), dummy_binding(), c}};
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_bf16_add_skinny");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), pairs_per_wg), std::uint32_t(m), 1u,
                          &pc, sizeof(pc), batch.bound_pipeline_cache());
     return;
@@ -589,11 +617,22 @@ void Kernels::record_gemm_bf16_add(vk::Batch& batch, vk::BufferBinding a, vk::Bu
 
   const GemmBf16Push pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), 2u, alpha};
   const std::array<vk::BufferBinding, 4> bindings = {{a, b, dummy_binding(), c}};
+#ifdef TELA_VK_HAVE_COOP_MAT_INT8
+  if (has_xmx_bf16_ && m >= 16 && n >= 16 && k >= 16 && (k % 8) == 0 && ((a.offset | b.offset) & 15u) == 0u) {
+    auto& pipe = ensure_pipeline(gemm_bf16_xmx_, vk_shaders::k_gemm_bf16_xmx_spv, 4, sizeof(GemmBf16Push), 16u);
+    batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_bf16_add_xmx");
+    pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
+                         div_up_u32(std::uint32_t(m), 256u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
+    return;
+  }
+#endif
 #ifdef TELA_VK_HAVE_COOP_MAT
   if (has_coop_mat_fp16_ && m >= 16 && n >= 16 && k >= 16) {
     auto& pipe = ensure_pipeline(gemm_bf16_coop_, vk_shaders::k_gemm_bf16_coop_spv, 4, sizeof(GemmBf16Push),
                                  ctx_->info().preferred_coop_subgroup_size);
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_bf16_add_coop");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
                          div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
     return;
@@ -601,6 +640,7 @@ void Kernels::record_gemm_bf16_add(vk::Batch& batch, vk::BufferBinding a, vk::Bu
 #endif
   auto& pipe = ensure_pipeline(gemm_bf16_, vk_shaders::k_gemm_bf16_spv, 4, sizeof(GemmBf16Push));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "gemm_bf16_add");
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 64u),
                        div_up_u32(std::uint32_t(m), 64u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
 }
@@ -630,7 +670,8 @@ void Kernels::record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
   }
 
 #ifdef TELA_VK_HAVE_COOP_MAT_INT8
-  if (has_coop_mat_int8_ && m >= 64 && n >= 64 && k >= 64 && (k % 16) == 0 && (b_i8.offset % 16u) == 0u) {
+  const bool xmx = has_xmx_int8_ && (k % 32) == 0;
+  if ((has_coop_mat_int8_ || xmx) && m >= 64 && n >= 64 && k >= 64 && (k % 16) == 0 && (b_i8.offset % 16u) == 0u) {
     const std::size_t act_bytes = std::size_t(m) * std::size_t(k);
     const std::size_t sc_bytes = std::size_t(m) * sizeof(float);
     ensure_i8_workspace(batch, act_bytes, sc_bytes);
@@ -648,13 +689,15 @@ void Kernels::record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
       i8_cache_ = {batch.id(), batch.barrier_epoch(), a.buffer, a.offset, m, k, false, true};
     }
 
-    auto& pipe = ensure_pipeline(gemm_w8a8_coop_, vk_shaders::k_gemm_w8a8_coop_spv, 6, sizeof(GemmPush),
-                                 ctx_->info().preferred_coop_subgroup_size);
+    auto& pipe = xmx ? ensure_pipeline(gemm_w8a8_xmx_, vk_shaders::k_gemm_w8a8_xmx_spv, 6, sizeof(GemmPush), 16u)
+                     : ensure_pipeline(gemm_w8a8_coop_, vk_shaders::k_gemm_w8a8_coop_spv, 6, sizeof(GemmPush),
+                                       ctx_->info().preferred_coop_subgroup_size);
     const GemmPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u};
     const std::array<vk::BufferBinding, 6> bindings = {{a_i8, b_i8, a_sc, scale, bias ? *bias : dummy_binding(), c}};
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, xmx ? "gemm_w8a8_xmx" : "gemm_w8a8_coop");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
-                         div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
+                         div_up_u32(std::uint32_t(m), xmx ? 256u : 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
     i8_buf_used_ = true;
     return;
   }
@@ -667,6 +710,7 @@ void Kernels::record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
     auto& pipe = ensure_pipeline(gemm_w8a16_coop_, vk_shaders::k_gemm_w8a16_coop_spv, 5, sizeof(GemmPush),
                                  ctx_->info().preferred_coop_subgroup_size);
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_w8a16_coop");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
                          div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
     return;
@@ -674,6 +718,7 @@ void Kernels::record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
 #endif
   auto& pipe = ensure_pipeline(gemm_int8_, vk_shaders::k_gemm_int8_spv, 5, sizeof(GemmPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "gemm_int8_portable");
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 64u),
                        div_up_u32(std::uint32_t(m), 64u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
 }
@@ -693,7 +738,8 @@ void Kernels::record_gemm_int8_convrot(vk::Batch& batch, vk::BufferBinding a, vk
   if (bias) require_bytes(*bias, std::size_t(n) * sizeof(std::uint16_t), "gemm_int8_convrot", "bias");
 
 #ifdef TELA_VK_HAVE_COOP_MAT_INT8
-  if (has_coop_mat_int8_ && m >= 64 && n >= 64 && (b_i8.offset % 16u) == 0u) {
+  const bool xmx = has_xmx_int8_ && (k % 32) == 0;
+  if ((has_coop_mat_int8_ || xmx) && m >= 64 && n >= 64 && (b_i8.offset % 16u) == 0u) {
     const std::size_t act_bytes = std::size_t(m) * std::size_t(k);
     const std::size_t sc_bytes = std::size_t(m) * sizeof(float);
     ensure_i8_workspace(batch, act_bytes, sc_bytes);
@@ -711,13 +757,15 @@ void Kernels::record_gemm_int8_convrot(vk::Batch& batch, vk::BufferBinding a, vk
       i8_cache_ = {batch.id(), batch.barrier_epoch(), a.buffer, a.offset, m, k, true, true};
     }
 
-    auto& pipe = ensure_pipeline(gemm_w8a8_coop_, vk_shaders::k_gemm_w8a8_coop_spv, 6, sizeof(GemmPush),
-                                 ctx_->info().preferred_coop_subgroup_size);
+    auto& pipe = xmx ? ensure_pipeline(gemm_w8a8_xmx_, vk_shaders::k_gemm_w8a8_xmx_spv, 6, sizeof(GemmPush), 16u)
+                     : ensure_pipeline(gemm_w8a8_coop_, vk_shaders::k_gemm_w8a8_coop_spv, 6, sizeof(GemmPush),
+                                       ctx_->info().preferred_coop_subgroup_size);
     const GemmPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u};
     const std::array<vk::BufferBinding, 6> bindings = {{a_i8, b_i8, a_sc, scale, bias ? *bias : dummy_binding(), c}};
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, xmx ? "gemm_w8a8_xmx" : "gemm_w8a8_coop");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
-                         div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
+                         div_up_u32(std::uint32_t(m), xmx ? 256u : 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
     i8_buf_used_ = true;
     return;
   }
@@ -738,6 +786,7 @@ void Kernels::record_gemm_int8_convrot(vk::Batch& batch, vk::BufferBinding a, vk
     const GemmSkinnyPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), 1u, 0u, 1.0f, bias ? 1u : 0u};
     const std::array<vk::BufferBinding, 5> bindings = {{rot, b_i8, scale, bias ? *bias : dummy_binding(), c}};
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_int8_skinny");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), pairs_per_wg), std::uint32_t(m), 1u,
                          &pc, sizeof(pc), batch.bound_pipeline_cache());
     return;
@@ -749,6 +798,7 @@ void Kernels::record_gemm_int8_convrot(vk::Batch& batch, vk::BufferBinding a, vk
     auto& pipe = ensure_pipeline(gemm_w8a16_coop_, vk_shaders::k_gemm_w8a16_coop_spv, 5, sizeof(GemmPush),
                                  ctx_->info().preferred_coop_subgroup_size);
     batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "gemm_w8a16_coop");
     pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
                          div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
     return;
@@ -756,6 +806,7 @@ void Kernels::record_gemm_int8_convrot(vk::Batch& batch, vk::BufferBinding a, vk
 #endif
   auto& pipe = ensure_pipeline(gemm_int8_, vk_shaders::k_gemm_int8_spv, 5, sizeof(GemmPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "gemm_int8_portable");
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 64u),
                        div_up_u32(std::uint32_t(m), 64u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
 }
@@ -844,7 +895,8 @@ void Kernels::record_gemm_w4a8(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
 void Kernels::record_gemm_int8_coop(vk::Batch& batch, vk::BufferBinding a_i8, vk::BufferBinding b_i8,
                                     vk::BufferBinding act_scale, vk::BufferBinding w_scale,
                                     const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k) {
-  if (!has_coop_mat_int8_) {
+  const bool xmx = has_xmx_int8_ && (k % 32) == 0 && m >= 8 && n >= 16;
+  if (!has_coop_mat_int8_ && !xmx) {
     throw std::runtime_error("vk_ops::gemm_int8_coop: cooperative matrix INT8 not supported on this device");
   }
   if (m <= 0 || n <= 0 || k <= 0 || (n % 2) != 0) {
@@ -861,14 +913,15 @@ void Kernels::record_gemm_int8_coop(vk::Batch& batch, vk::BufferBinding a_i8, vk
   const GemmPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u};
   const std::array<vk::BufferBinding, 6> bindings = {{a_i8, b_i8, act_scale, w_scale, bias ? *bias : dummy_binding(), c}};
   const bool use_v4 = (k % 16) == 0 && (a_i8.offset % 16u) == 0u && (b_i8.offset % 16u) == 0u;
-  auto& pipe = use_v4
+  auto& pipe = xmx ? ensure_pipeline(gemm_w8a8_xmx_, vk_shaders::k_gemm_w8a8_xmx_spv, 6, sizeof(GemmPush), 16u)
+               : use_v4
                    ? ensure_pipeline(gemm_w8a8_coop_, vk_shaders::k_gemm_w8a8_coop_spv, 6, sizeof(GemmPush),
                                      ctx_->info().preferred_coop_subgroup_size)
                    : ensure_pipeline(gemm_int8_coop_, vk_shaders::k_gemm_int8_coop_spv, 6, sizeof(GemmPush),
                                      ctx_->info().preferred_coop_subgroup_size);
   batch.track(&pipe);
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
-                       div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
+                       div_up_u32(std::uint32_t(m), xmx ? 256u : 128u), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
 #endif
 }
 
@@ -1071,6 +1124,7 @@ void Kernels::record_rmsnorm_bf16_slice(vk::Batch& batch, vk::BufferBinding x, c
   }};
   auto& pipe = ensure_pipeline(rmsnorm_bf16_, vk_shaders::k_rmsnorm_bf16_spv, 7, sizeof(RmsNormPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "rmsnorm_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, std::uint32_t(p.rows), 1u, 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -1142,6 +1196,7 @@ void Kernels::record_layernorm_bf16_slice(vk::Batch& batch, vk::BufferBinding x,
   }};
   auto& pipe = ensure_pipeline(layernorm_bf16_, vk_shaders::k_layernorm_bf16_spv, 8, sizeof(RmsNormPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "layernorm_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, std::uint32_t(p.rows), 1u, 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -1391,6 +1446,7 @@ void Kernels::record_swiglu_bf16(vk::Batch& batch, vk::BufferBinding gate_up, vk
   const std::uint32_t pairs = std::uint32_t(cols / 2);
   auto& pipe = ensure_pipeline(swiglu_bf16_, vk_shaders::k_swiglu_bf16_spv, 2, sizeof(SwiGLUPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "swiglu_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(pairs, 256u), std::uint32_t(rows), 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -1465,6 +1521,7 @@ void Kernels::record_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::Buffe
   const std::array<vk::BufferBinding, 2> bindings = {{dst, src}};
   auto& pipe = ensure_pipeline(add_bf16_, vk_shaders::k_add_bf16_spv, 2, sizeof(AddPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "add_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(words, 256u), 1u, 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -1482,6 +1539,7 @@ void Kernels::record_add_row_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::B
   const std::array<vk::BufferBinding, 2> bindings = {{dst, row_src}};
   auto& pipe = ensure_pipeline(add_bf16_, vk_shaders::k_add_bf16_spv, 2, sizeof(AddPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "add_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(words, 256u), 1u, 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -1506,6 +1564,7 @@ void Kernels::record_add_slice_bf16(vk::Batch& batch, vk::BufferBinding a, vk::B
   const std::array<vk::BufferBinding, 3> bindings = {{a, b, out}};
   auto& pipe = ensure_pipeline(add_slice_bf16_, vk_shaders::k_add_slice_bf16_spv, 3, sizeof(AddSlicePush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "add_slice_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(p.count / 2u, 256u), 1u, 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -1542,6 +1601,7 @@ void Kernels::record_gated_add_bf16_slice(vk::Batch& batch, vk::BufferBinding ds
   const std::uint32_t pairs = std::uint32_t(p.cols / 2);
   auto& pipe = ensure_pipeline(gated_add_bf16_, vk_shaders::k_gated_add_bf16_spv, 3, sizeof(GatedAddPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "gated_add_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(pairs, 256u), std::uint32_t(p.rows), 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -1569,6 +1629,7 @@ void Kernels::record_pdd_blend_bf16(vk::Batch& batch, vk::BufferBinding in, vk::
   const std::array<vk::BufferBinding, 2> bindings = {{in, out}};
   auto& pipe = ensure_pipeline(pdd_blend_bf16_, vk_shaders::k_pdd_blend_bf16_spv, 2, sizeof(PddBlendPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "pdd_blend_bf16");
   pipe.record_dispatch(batch.cmd(), bindings,
                        clamped_grid_1d(std::size_t(p.rows) * std::size_t(p.head_cols / 2), 256u), 1u, 1u,
                        &pc, sizeof(pc), batch.bound_pipeline_cache());
@@ -1682,6 +1743,24 @@ void Kernels::record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::Buffer
   const std::array<vk::BufferBinding, 4> bindings = {{q, k, v, out}};
 #ifdef TELA_VK_HAVE_COOP_MAT_INT8
   const bool aligned16_i8 = ((q.offset | k.offset | v.offset | out.offset) & 15u) == 0u;
+  if (has_xmx_bf16_ && aligned16_i8 && params.head_dim == 128 && eff_q_len >= 8) {
+    auto& pipe = ensure_pipeline(attn_bf16_xmx_d128_, vk_shaders::k_attn_bf16_xmx_d128_spv, 4, sizeof(AttnPush), 16u);
+    batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "attn_bf16_xmx_d128");
+    pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(eff_q_len), 256u),
+                         std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
+                         batch.bound_pipeline_cache());
+    return;
+  }
+  if (has_xmx_bf16_ && aligned16_i8 && params.head_dim == 64 && eff_q_len >= 8) {
+    auto& pipe = ensure_pipeline(attn_bf16_xmx_d64_, vk_shaders::k_attn_bf16_xmx_d64_spv, 4, sizeof(AttnPush), 16u);
+    batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "attn_bf16_xmx_d64");
+    pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(eff_q_len), 128u),
+                         std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
+                         batch.bound_pipeline_cache());
+    return;
+  }
   if (params.allow_int8 && has_coop_mat_int8_ && aligned16_i8 && params.head_dim == 128 && eff_q_len >= 16 &&
       params.kv_len >= 32) {
     if (use_attn_reg_accum_ && ctx_->info().max_shared_mem_bytes >= 20480u) {
@@ -1759,6 +1838,7 @@ void Kernels::record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::Buffer
 #endif
   auto& pipe = ensure_pipeline(attn_bf16_, vk_shaders::k_attn_bf16_spv, 4, sizeof(AttnPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "attn_bf16_portable");
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(eff_q_len), 16u),
                        std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
@@ -1828,6 +1908,7 @@ void Kernels::record_qkv_split_bf16(vk::Batch& batch, vk::BufferBinding qkv, con
   }};
   auto& pipe = ensure_pipeline(qkv_split_bf16_, vk_shaders::k_qkv_split_bf16_spv, 7, sizeof(QkvSplitPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "qkv_split_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, std::uint32_t(params.heads), std::uint32_t(params.rows), 1u,
                        &pc, sizeof(pc), batch.bound_pipeline_cache());
 }
@@ -1871,8 +1952,11 @@ void Kernels::record_attn_spark_bf16(vk::Batch& batch, vk::BufferBinding q, vk::
   const std::array<vk::BufferBinding, 2> km_bindings = {{k, km_bind}};
   auto& km_pipe = ensure_pipeline(spark_k_means_, vk_shaders::k_spark_k_means_spv, 2, sizeof(SparkKMeansPush));
   batch.track(&km_pipe);
-  km_pipe.record_dispatch(batch.cmd(), km_bindings, std::uint32_t(num_tiles), std::uint32_t(params.kv_heads), 1u,
-                          &km_pc, sizeof(km_pc), batch.bound_pipeline_cache());
+  {
+    vk::Batch::ProfileScope ps(batch, "spark_k_means");
+    km_pipe.record_dispatch(batch.cmd(), km_bindings, std::uint32_t(num_tiles), std::uint32_t(params.kv_heads), 1u,
+                            &km_pc, sizeof(km_pc), batch.bound_pipeline_cache());
+  }
   batch.barrier();
 
   const int eff_q_len =
@@ -1895,6 +1979,15 @@ void Kernels::record_attn_spark_bf16(vk::Batch& batch, vk::BufferBinding q, vk::
   const std::array<vk::BufferBinding, 5> bindings = {{q, k, v, km_bind, out}};
 #ifdef TELA_VK_HAVE_COOP_MAT_INT8
   const bool aligned16_i8 = ((q.offset | k.offset | v.offset | out.offset) & 15u) == 0u;
+  if (has_xmx_bf16_ && aligned16_i8 && params.head_dim == 128 && eff_q_len >= 8) {
+    auto& pipe = ensure_pipeline(attn_spark_xmx_d128_, vk_shaders::k_attn_spark_xmx_d128_spv, 5,
+                                 sizeof(AttnSparkPush), 16u);
+    batch.track(&pipe);
+    vk::Batch::ProfileScope ps(batch, "attn_spark_xmx_d128");
+    pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(eff_q_len), 64u),
+                         std::uint32_t(params.q_heads), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
+    return;
+  }
   if (params.allow_int8 && has_coop_mat_int8_ && aligned16_i8 && params.head_dim == 128 && eff_q_len >= 64) {
     if (use_attn_reg_accum_ && ctx_->info().max_shared_mem_bytes >= 28672u) {
       auto& pipe = ensure_pipeline(attn_spark_i8_coop_d128_reg_, vk_shaders::k_attn_spark_i8_coop_d128_reg_spv, 5,
@@ -2245,6 +2338,7 @@ void Kernels::record_vae_unpatch_blend(vk::Batch& batch, const vk::BufferBinding
   }};
   auto& pipe = ensure_pipeline(vae_unpatch_blend_, vk_shaders::k_vae_unpatch_blend_spv, 5, sizeof(VaeUnpatchBlendPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "vae_unpatch_blend");
   pipe.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(work, 256u), 1u, 1u, &pc, sizeof(pc),
                        batch.bound_pipeline_cache());
 }
@@ -2260,6 +2354,7 @@ void Kernels::record_convrot256_bf16(vk::Batch& batch, vk::BufferBinding x_bf16,
   const std::array<vk::BufferBinding, 2> bindings = {{x_bf16, y_bf16}};
   auto& pipe = ensure_pipeline(convrot256_bf16_, vk_shaders::k_convrot256_bf16_spv, 2, sizeof(ConvrotPush));
   batch.track(&pipe);
+  vk::Batch::ProfileScope ps(batch, "convrot256_bf16");
   pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(cols / 256), 4u),
                        static_cast<std::uint32_t>(rows), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
 }

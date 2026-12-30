@@ -299,6 +299,16 @@ void probe_coop_mat_caps(VkInstance instance, VkPhysicalDevice phys, DeviceInfo&
   for (auto& pr : props) pr.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
   if (fn(phys, &count, props.data()) != VK_SUCCESS) return;
   for (const auto& pr : props) {
+    if (pr.scope == VK_SCOPE_SUBGROUP_KHR && pr.MSize == 8 && pr.NSize == 16 && pr.KSize == 32 &&
+        pr.AType == VK_COMPONENT_TYPE_SINT8_KHR && pr.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+        pr.CType == VK_COMPONENT_TYPE_SINT32_KHR && pr.ResultType == VK_COMPONENT_TYPE_SINT32_KHR) {
+      info.has_coop_mat_int8_xmx = true;
+    }
+    if (pr.scope == VK_SCOPE_SUBGROUP_KHR && pr.MSize == 8 && pr.NSize == 16 && pr.KSize == 16 &&
+        pr.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR && pr.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+        pr.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && pr.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+      info.has_coop_mat_bf16_xmx = true;
+    }
     if (pr.scope != VK_SCOPE_SUBGROUP_KHR || pr.MSize != 16 || pr.NSize != 16 || pr.KSize != 16) continue;
     if (pr.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && pr.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
         pr.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && pr.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
@@ -447,9 +457,10 @@ Context::Context(int device_index, bool enable_validation) {
     if (enable_push_desc) dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 
     const bool enable_fp16 = info_.has_fp16 && info_.has_storage_16bit && info_.api_version >= VK_API_VERSION_1_2;
-    const bool enable_cm = info_.has_coop_mat && (info_.has_coop_mat_fp16 || info_.has_coop_mat_int8) && enable_fp16 &&
+    const bool enable_cm = info_.has_coop_mat && (info_.has_coop_mat_fp16 || info_.has_coop_mat_int8 || info_.has_coop_mat_int8_xmx) && enable_fp16 &&
                            !env_flag_enabled("TELA_VK_NO_COOP_MAT");
     if (enable_cm) dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    if (enable_cm && info_.has_coop_mat_bf16_xmx) dev_exts.push_back(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
     const bool enable_ssc = info_.api_version >= VK_API_VERSION_1_3 && info_.has_subgroup_size_control &&
                             !env_flag_enabled("TELA_VK_NO_SUBGROUP_CONTROL");
     const bool enable_full_sg = enable_ssc && info_.has_compute_full_subgroups;
@@ -491,6 +502,14 @@ Context::Context(int device_index, bool enable_validation) {
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR feat_bf16{};
+    feat_bf16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+    if (enable_cm && info_.has_coop_mat_bf16_xmx) {
+      feat_bf16.shaderBFloat16Type = VK_TRUE;
+      feat_bf16.shaderBFloat16CooperativeMatrix = VK_TRUE;
+      feat_bf16.pNext = feat_cm.pNext;
+      feat_cm.pNext = &feat_bf16;
+    }
     if (enable_cm) dci.pNext = &feat_cm;
     else if (info_.api_version >= VK_API_VERSION_1_3) dci.pNext = &feat13;
     else if (info_.api_version >= VK_API_VERSION_1_2) dci.pNext = &feat12;
@@ -801,6 +820,21 @@ void Context::wait_slot(CmdSlot& slot) {
   if (!slot.in_flight) return;
   TELA_VK_CHECK(vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, UINT64_MAX));
   slot.in_flight = false;
+  if (!slot.profile_spans.empty() && slot.profile_pool != VK_NULL_HANDLE && slot.profile_next_q > 0u) {
+    std::vector<std::uint64_t> stamps(slot.profile_next_q, 0u);
+    if (vkGetQueryPoolResults(device_, slot.profile_pool, 0, slot.profile_next_q,
+                              stamps.size() * sizeof(std::uint64_t), stamps.data(), sizeof(std::uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+      for (const auto& sp : slot.profile_spans) {
+        if (sp.end_q < stamps.size() && stamps[sp.end_q] >= stamps[sp.begin_q]) {
+          const double ms = double(stamps[sp.end_q] - stamps[sp.begin_q]) * double(info_.timestamp_period_ns) * 1e-6;
+          record_profile_sample(sp.label, ms);
+        }
+      }
+    }
+    slot.profile_spans.clear();
+    slot.profile_next_q = 0;
+  }
   slot.keep_alive.clear();
   if (in_flight_count_ > 0) --in_flight_count_;
   finish_slot_tracks(slot);
@@ -1025,6 +1059,25 @@ void Context::dump_profile(std::string_view header) noexcept {
   profile_entries_.clear();
 }
 
+std::uint32_t Context::profile_begin_span(const char* label) {
+  if (!profile_active_ || !cmd_recording_ || !label) return UINT32_MAX;
+  CmdSlot& slot = cmd_ring_[ring_idx_];
+  if (slot.profile_pool == VK_NULL_HANDLE || slot.profile_next_q + 2u > k_profile_queries) return UINT32_MAX;
+  const std::uint32_t q0 = slot.profile_next_q++;
+  const std::uint32_t q1 = slot.profile_next_q++;
+  vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.profile_pool, q0);
+  slot.profile_spans.push_back({label, q0, q1});
+  return static_cast<std::uint32_t>(slot.profile_spans.size() - 1u);
+}
+
+void Context::profile_end_span(std::uint32_t span_idx) noexcept {
+  if (span_idx == UINT32_MAX || !profile_active_ || !cmd_recording_) return;
+  CmdSlot& slot = cmd_ring_[ring_idx_];
+  if (slot.profile_pool == VK_NULL_HANDLE || span_idx >= slot.profile_spans.size()) return;
+  vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.profile_pool,
+                      slot.profile_spans[span_idx].end_q);
+}
+
 void Context::reset() noexcept {
   if (profile_active_ && !profile_entries_.empty()) dump_profile("context");
   if (device_ != VK_NULL_HANDLE) {
@@ -1040,6 +1093,7 @@ void Context::reset() noexcept {
     destroy_staging(upload_staging_);
     destroy_staging(readback_staging_);
     for (auto& slot : cmd_ring_) {
+      if (slot.profile_pool != VK_NULL_HANDLE) vkDestroyQueryPool(device_, slot.profile_pool, nullptr);
       if (slot.fence != VK_NULL_HANDLE) vkDestroyFence(device_, slot.fence, nullptr);
       slot = {};
     }
@@ -1134,6 +1188,19 @@ void Context::begin_commands() {
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   TELA_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
   cmd_recording_ = true;
+  if (profile_active_ && info_.timestamp_valid_bits > 0 && info_.timestamp_period_ns > 0.0f) {
+    CmdSlot& slot = cmd_ring_[ring_idx_];
+    if (slot.profile_pool == VK_NULL_HANDLE) {
+      VkQueryPoolCreateInfo qci{};
+      qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      qci.queryCount = k_profile_queries;
+      TELA_VK_CHECK(vkCreateQueryPool(device_, &qci, nullptr, &slot.profile_pool));
+    }
+    vkCmdResetQueryPool(cmd, slot.profile_pool, 0, k_profile_queries);
+    slot.profile_spans.clear();
+    slot.profile_next_q = 0;
+  }
 }
 
 void Context::compute_barrier() {
@@ -1161,6 +1228,8 @@ void Context::abort_commands() noexcept {
   if (device_ != VK_NULL_HANDLE && cmd_ring_[ring_idx_].cmd != VK_NULL_HANDLE) {
     (void)vkResetCommandBuffer(cmd_ring_[ring_idx_].cmd, 0);
   }
+  cmd_ring_[ring_idx_].profile_spans.clear();
+  cmd_ring_[ring_idx_].profile_next_q = 0;
   cmd_recording_ = false;
 }
 

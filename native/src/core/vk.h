@@ -63,6 +63,8 @@ struct DeviceInfo {
   bool has_coop_mat_fp16 = false;
   bool has_coop_mat_bf16 = false;
   bool has_coop_mat_int8 = false;
+  bool has_coop_mat_bf16_xmx = false;  // Intel: 8x16 * 16x16 in BF16 with FP32 sums, subgroup 16
+  bool has_coop_mat_int8_xmx = false;  // Intel: 8x32 * 32x16, subgroup 16
   bool has_subgroup_size_control = false;
   bool has_compute_full_subgroups = false;
   bool has_host_visible_device_local = false;
@@ -155,6 +157,8 @@ class Context {
   void staged_download(VkBuffer src, std::size_t src_offset, void* dst, std::size_t bytes);
   void record_profile_sample(std::string_view label, double ms) noexcept;
   void dump_profile(std::string_view header = {}) noexcept;
+  std::uint32_t profile_begin_span(const char* label);
+  void profile_end_span(std::uint32_t span_idx) noexcept;
 
   void begin_commands();
   void compute_barrier();
@@ -206,13 +210,23 @@ class Context {
   };
 
   static constexpr std::size_t k_cmd_ring = 2;
+  static constexpr std::uint32_t k_profile_queries = 512;
+
+  struct ProfileSpan {
+    const char* label = nullptr;
+    std::uint32_t begin_q = 0;
+    std::uint32_t end_q = 0;
+  };
 
   struct CmdSlot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    VkQueryPool profile_pool = VK_NULL_HANDLE;
     bool in_flight = false;
     std::vector<class ComputePipeline*> tracked;
     std::vector<Buffer> keep_alive;
+    std::vector<ProfileSpan> profile_spans;
+    std::uint32_t profile_next_q = 0;
   };
 
   void ensure_staging(StagingBuf& sb, std::size_t min_bytes, bool readback);
@@ -429,6 +443,17 @@ class Batch {
   void submit();
   void submit_async();
   bool active() const noexcept { return active_; }
+
+  struct ProfileScope {
+    Context* ctx = nullptr;
+    std::uint32_t idx = UINT32_MAX;
+    ProfileScope(Batch& b, const char* label) : ctx(&b.ctx_), idx(b.ctx_.profile_begin_span(label)) {}
+    ~ProfileScope() noexcept {
+      if (ctx && idx != UINT32_MAX) ctx->profile_end_span(idx);
+    }
+    ProfileScope(const ProfileScope&) = delete;
+    ProfileScope& operator=(const ProfileScope&) = delete;
+  };
 
  private:
   void finish_tracks() noexcept;

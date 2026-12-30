@@ -234,6 +234,7 @@ class Kernels {
   bool has_coop_mat_fp16() const noexcept { return has_coop_mat_fp16_; }
   bool has_coop_mat_int8() const noexcept { return has_coop_mat_int8_; }
   bool use_attn_int8() const noexcept { return use_attn_int8_; }
+  bool has_xmx_int8() const noexcept { return has_xmx_int8_; }
 
   void record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b,
                         const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
@@ -487,6 +488,11 @@ class Kernels {
   vk::ComputePipeline gemm_w8a16_coop_;
   vk::ComputePipeline gemm_int8_coop_;
   vk::ComputePipeline gemm_w8a8_coop_;
+  vk::ComputePipeline gemm_w8a8_xmx_;
+  vk::ComputePipeline gemm_bf16_xmx_;
+  vk::ComputePipeline attn_bf16_xmx_d128_;
+  vk::ComputePipeline attn_bf16_xmx_d64_;
+  vk::ComputePipeline attn_spark_xmx_d128_;
   vk::ComputePipeline gemm_w4a8_bf16_;
   vk::ComputePipeline gemm_w4a8_coop_;
   vk::ComputePipeline gemm_int4_;
@@ -558,6 +564,8 @@ class Kernels {
   bool has_coop_mat_int8_ = false;
   bool use_attn_reg_accum_ = false;
   bool use_attn_int8_ = false;
+  bool has_xmx_int8_ = false;
+  bool has_xmx_bf16_ = false;
 };
 
 }
