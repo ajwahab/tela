@@ -43,9 +43,12 @@
 #include "vk_vae_unpatch_blend_spv.h"
 
 #ifdef TELA_VK_HAVE_COOP_MAT
+#include "vk_attn_bf16_coop_d128_reg_spv.h"
 #include "vk_attn_bf16_coop_d128_spv.h"
 #include "vk_attn_bf16_coop_d256_spv.h"
+#include "vk_attn_bf16_coop_reg_spv.h"
 #include "vk_attn_bf16_coop_spv.h"
+#include "vk_attn_spark_coop_d128_reg_spv.h"
 #include "vk_attn_spark_coop_d128_spv.h"
 #include "vk_conv1d_bf16_coop_spv.h"
 #include "vk_conv2d_bf16_coop_spv.h"
@@ -457,6 +460,7 @@ Kernels::Kernels(vk::Context& ctx)
   dummy_.fill_zero(ctx);
 #ifdef TELA_VK_HAVE_COOP_MAT
   has_coop_mat_fp16_ = ctx.info().coop_mat_enabled && ctx.info().has_coop_mat_fp16 && ctx.info().fp16_enabled;
+  use_attn_reg_accum_ = has_coop_mat_fp16_ && ctx.info().prefer_attn_reg_accum;
 #endif
 #ifdef TELA_VK_HAVE_COOP_MAT_INT8
   has_coop_mat_int8_ = ctx.info().coop_mat_enabled && ctx.info().has_coop_mat_int8 && ctx.info().has_int8 &&
@@ -1540,25 +1544,45 @@ void Kernels::record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::Buffer
   const std::array<vk::BufferBinding, 4> bindings = {{q, k, v, out}};
 #ifdef TELA_VK_HAVE_COOP_MAT
   const bool aligned16 = ((q.offset | k.offset | v.offset | out.offset) & 15u) == 0u;
-  if (has_coop_mat_fp16_ && ctx_->info().max_shared_mem_bytes >= 40960u && params.head_dim == 64 &&
-      params.q_len >= 16 && params.kv_len >= 32) {
-    auto& pipe = ensure_pipeline(attn_bf16_coop_, vk_shaders::k_attn_bf16_coop_spv, 4, sizeof(AttnPush),
-                                 ctx_->info().preferred_coop_subgroup_size);
-    batch.track(&pipe);
-    pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
-                         std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
-                         batch.bound_pipeline_cache());
-    return;
+  if (has_coop_mat_fp16_ && params.head_dim == 64 && params.q_len >= 16 && params.kv_len >= 32) {
+    if (use_attn_reg_accum_ && ctx_->info().max_shared_mem_bytes >= 24576u) {
+      auto& pipe = ensure_pipeline(attn_bf16_coop_reg_, vk_shaders::k_attn_bf16_coop_reg_spv, 4, sizeof(AttnPush),
+                                   ctx_->info().preferred_coop_subgroup_size);
+      batch.track(&pipe);
+      pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
+                           std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
+                           batch.bound_pipeline_cache());
+      return;
+    }
+    if (ctx_->info().max_shared_mem_bytes >= 40960u) {
+      auto& pipe = ensure_pipeline(attn_bf16_coop_, vk_shaders::k_attn_bf16_coop_spv, 4, sizeof(AttnPush),
+                                   ctx_->info().preferred_coop_subgroup_size);
+      batch.track(&pipe);
+      pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
+                           std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
+                           batch.bound_pipeline_cache());
+      return;
+    }
   }
-  if (has_coop_mat_fp16_ && aligned16 && ctx_->info().max_shared_mem_bytes >= 57344u && params.head_dim == 128 &&
-      params.q_len >= 16 && params.kv_len >= 32) {
-    auto& pipe = ensure_pipeline(attn_bf16_coop_d128_, vk_shaders::k_attn_bf16_coop_d128_spv, 4, sizeof(AttnPush),
-                                 ctx_->info().preferred_coop_subgroup_size);
-    batch.track(&pipe);
-    pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
-                         std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
-                         batch.bound_pipeline_cache());
-    return;
+  if (has_coop_mat_fp16_ && aligned16 && params.head_dim == 128 && params.q_len >= 16 && params.kv_len >= 32) {
+    if (use_attn_reg_accum_ && ctx_->info().max_shared_mem_bytes >= 24576u) {
+      auto& pipe = ensure_pipeline(attn_bf16_coop_d128_reg_, vk_shaders::k_attn_bf16_coop_d128_reg_spv, 4,
+                                   sizeof(AttnPush), ctx_->info().preferred_coop_subgroup_size);
+      batch.track(&pipe);
+      pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
+                           std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
+                           batch.bound_pipeline_cache());
+      return;
+    }
+    if (ctx_->info().max_shared_mem_bytes >= 57344u) {
+      auto& pipe = ensure_pipeline(attn_bf16_coop_d128_, vk_shaders::k_attn_bf16_coop_d128_spv, 4, sizeof(AttnPush),
+                                   ctx_->info().preferred_coop_subgroup_size);
+      batch.track(&pipe);
+      pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
+                           std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc),
+                           batch.bound_pipeline_cache());
+      return;
+    }
   }
   if (has_coop_mat_fp16_ && aligned16 && ctx_->info().max_shared_mem_bytes >= 46080u && params.head_dim == 256 &&
       params.q_len >= 16 && params.kv_len >= 16) {
@@ -1706,14 +1730,23 @@ void Kernels::record_attn_spark_bf16(vk::Batch& batch, vk::BufferBinding q, vk::
   const std::array<vk::BufferBinding, 5> bindings = {{q, k, v, km_bind, out}};
 #ifdef TELA_VK_HAVE_COOP_MAT
   const bool aligned16 = ((q.offset | k.offset | v.offset | out.offset) & 15u) == 0u;
-  if (has_coop_mat_fp16_ && aligned16 && ctx_->info().max_shared_mem_bytes >= 65536u && params.head_dim == 128 &&
-      params.q_len >= 64) {
-    auto& pipe = ensure_pipeline(attn_spark_coop_d128_, vk_shaders::k_attn_spark_coop_d128_spv, 5,
-                                 sizeof(AttnSparkPush), ctx_->info().preferred_coop_subgroup_size);
-    batch.track(&pipe);
-    pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
-                         std::uint32_t(params.q_heads), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
-    return;
+  if (has_coop_mat_fp16_ && aligned16 && params.head_dim == 128 && params.q_len >= 64) {
+    if (use_attn_reg_accum_ && ctx_->info().max_shared_mem_bytes >= 32768u) {
+      auto& pipe = ensure_pipeline(attn_spark_coop_d128_reg_, vk_shaders::k_attn_spark_coop_d128_reg_spv, 5,
+                                   sizeof(AttnSparkPush), ctx_->info().preferred_coop_subgroup_size);
+      batch.track(&pipe);
+      pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
+                           std::uint32_t(params.q_heads), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
+      return;
+    }
+    if (ctx_->info().max_shared_mem_bytes >= 65536u) {
+      auto& pipe = ensure_pipeline(attn_spark_coop_d128_, vk_shaders::k_attn_spark_coop_d128_spv, 5,
+                                   sizeof(AttnSparkPush), ctx_->info().preferred_coop_subgroup_size);
+      batch.track(&pipe);
+      pipe.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
+                           std::uint32_t(params.q_heads), 1u, &pc, sizeof(pc), batch.bound_pipeline_cache());
+      return;
+    }
   }
 #endif
   auto& pipe = ensure_pipeline(attn_spark_bf16_, vk_shaders::k_attn_spark_bf16_spv, 5, sizeof(AttnSparkPush));

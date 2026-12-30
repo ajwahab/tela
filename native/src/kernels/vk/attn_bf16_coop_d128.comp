@@ -8,12 +8,15 @@
 
 // Cooperative-matrix FlashAttention-2 for head_dim == 128 (BR=64, BC=32, 4 independent subgroups,
 // 128-bit uvec4 loads, subgroup-reduced overflow checks, register-lean PV loop for 128 VGPRs).
-// Offline opt-in for dedicated Radeon 8060S wave32 builds only. Pass
-// -DTELA_VK_D128_GFX1151=1 to the shader compiler. GLSL cannot identify the GPU.
+// Pass -DTELA_VK_ATTN_REG_ACCUM=1 (or legacy -DTELA_VK_D128_GFX1151=1) for the wave32 per-lane
+// VGPR accumulator variant (drops 32 KiB sm_o LDS on AMD RDNA3/3.5/4 wave32 GPUs).
 #ifndef TELA_VK_D128_GFX1151
 #define TELA_VK_D128_GFX1151 0
 #endif
-#if TELA_VK_D128_GFX1151
+#ifndef TELA_VK_ATTN_REG_ACCUM
+#define TELA_VK_ATTN_REG_ACCUM TELA_VK_D128_GFX1151
+#endif
+#if TELA_VK_ATTN_REG_ACCUM
 #extension GL_EXT_control_flow_attributes : require
 #endif
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -21,7 +24,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { uvec4 q_v4[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufK { uvec4 k_v4[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufV { uvec4 v_v4[]; };
-#if TELA_VK_D128_GFX1151
+#if TELA_VK_ATTN_REG_ACCUM
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { uint o_words[]; };
 #else
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { uvec4 o_v4[]; };
@@ -71,7 +74,7 @@ const float LOG2E = 1.4426950408889634;
 shared float16_t sm_kv[BC * SK];
 shared float sm_s[4][16u * SS];
 shared float16_t sm_p[4][16u * SP];
-#if !TELA_VK_D128_GFX1151
+#if !TELA_VK_ATTN_REG_ACCUM
 shared float sm_o[4][16u * 128u];
 #endif
 shared float sm_m[4][16];
@@ -110,7 +113,7 @@ void main() {
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1, q2, q3, q4, q5, q6, q7;
     float sq = 1.0;
-#if TELA_VK_D128_GFX1151
+#if TELA_VK_ATTN_REG_ACCUM
     // Four 32-column strips, eight pairs per lane in each strip. Keep the
     // indices constant after unrolling so the compiler can scalarize the array.
     vec2 accum[32];
@@ -172,7 +175,7 @@ void main() {
         }
         subgroupBarrier();
       }
-#if !TELA_VK_D128_GFX1151
+#if !TELA_VK_ATTN_REG_ACCUM
       for (uint idx = lane; idx < 16u * 128u; idx += sg_sz) sm_o[sg][idx] = 0.0;
 #endif
       for (uint r = lane; r < 16u; r += sg_sz) {
@@ -388,7 +391,7 @@ void main() {
         coopMatLoad(p0, sm_p[sg], 0u, SP, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(p1, sm_p[sg], 16u, SP, gl_CooperativeMatrixLayoutRowMajor);
 
-#if TELA_VK_D128_GFX1151
+#if TELA_VK_ATTN_REG_ACCUM
         [[unroll]]
 #endif
         for (uint dc = 0u; dc < 128u; dc += 32u) {
@@ -409,7 +412,7 @@ void main() {
           coopMatStore(pv, sm_s[sg], 16u, SS, gl_CooperativeMatrixLayoutRowMajor);
           subgroupBarrier();
 
-#if TELA_VK_D128_GFX1151
+#if TELA_VK_ATTN_REG_ACCUM
           [[unroll]] for (uint i = 0u; i < 8u; ++i) {
             uint r = (lane >> 4u) + i * (sg_sz >> 4u);
             if (r < 16u) {
@@ -432,7 +435,7 @@ void main() {
     }
 
     if (active_sg) {
-#if TELA_VK_D128_GFX1151
+#if TELA_VK_ATTN_REG_ACCUM
       [[unroll]] for (uint strip = 0u; strip < 4u; ++strip) {
         [[unroll]] for (uint i = 0u; i < 8u; ++i) {
           uint r = (lane >> 4u) + i * (sg_sz >> 4u);

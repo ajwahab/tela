@@ -78,6 +78,7 @@ struct DeviceInfo {
   bool timeline_semaphore_enabled = false;
   bool sync2_enabled = false;
   bool bda_enabled = false;
+  bool prefer_attn_reg_accum = false;
   std::uint32_t preferred_coop_subgroup_size = 0;
 };
 

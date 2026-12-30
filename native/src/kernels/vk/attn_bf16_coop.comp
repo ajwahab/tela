@@ -6,6 +6,13 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
+// Pass -DTELA_VK_ATTN_REG_ACCUM=1 for the wave32 per-lane VGPR accumulator variant (drops 16 KiB sm_o LDS).
+#ifndef TELA_VK_ATTN_REG_ACCUM
+#define TELA_VK_ATTN_REG_ACCUM 0
+#endif
+#if TELA_VK_ATTN_REG_ACCUM
+#extension GL_EXT_control_flow_attributes : require
+#endif
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { uint q_words[]; };
@@ -56,7 +63,9 @@ shared float16_t sm_k[BC * SK];
 shared float16_t sm_v[BC * SK];
 shared float sm_s[4][16u * BC];
 shared float16_t sm_p[4][16u * BC];
+#if !TELA_VK_ATTN_REG_ACCUM
 shared float sm_o[4][16u * 64u];
+#endif
 shared float sm_m[4][16];
 shared float sm_l[4][16];
 shared float sm_alpha[4][16];
@@ -93,6 +102,12 @@ void main() {
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1, q2, q3;
     float sq = 1.0;
+#if TELA_VK_ATTN_REG_ACCUM
+    // Four 16-column strips, four row-pairs per lane in each strip. Keep indices
+    // constant after unrolling so the compiler scalarizes the array into VGPRs.
+    vec2 accum[16];
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) accum[i] = vec2(0.0);
+#endif
 
     if (active_sg) {
       float q_lmax = 0.0;
@@ -147,7 +162,9 @@ void main() {
       coopMatLoad(q2, sm_p[sg], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
       coopMatLoad(q3, sm_p[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
 
+#if !TELA_VK_ATTN_REG_ACCUM
       for (uint idx = lane; idx < 16u * 64u; idx += sg_sz) sm_o[sg][idx] = 0.0;
+#endif
       for (uint r = lane; r < 16u; r += sg_sz) {
         sm_m[sg][r] = -1e30;
         sm_l[sg][r] = 0.0;
@@ -318,6 +335,9 @@ void main() {
         coopMatLoad(p0, sm_p[sg], 0u, BC, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(p1, sm_p[sg], 16u, BC, gl_CooperativeMatrixLayoutRowMajor);
 
+#if TELA_VK_ATTN_REG_ACCUM
+        [[unroll]]
+#endif
         for (uint dc = 0u; dc < 64u; dc += 16u) {
           coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb0, vb1;
           coopMatLoad(vb0, sm_v, 0u * SK + dc, SK, gl_CooperativeMatrixLayoutRowMajor);
@@ -328,11 +348,22 @@ void main() {
           pv = coopMatMulAdd(p1, vb1, pv);
           coopMatStore(pv, sm_s[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
           subgroupBarrier();
+#if TELA_VK_ATTN_REG_ACCUM
+          [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            uint r = (lane >> 3u) + i * (sg_sz >> 3u);
+            if (r < 16u) {
+              uint a = r * 16u + 2u * (lane & 7u);
+              uint j = (dc >> 2u) + i;
+              accum[j] = fma(accum[j], vec2(sm_alpha[sg][r]), vec2(sm_s[sg][a], sm_s[sg][a + 1u]) * sv);
+            }
+          }
+#else
           for (uint idx = lane; idx < 256u; idx += sg_sz) {
             uint r = idx >> 4u;
             uint c = idx & 15u;
             sm_o[sg][r * 64u + dc + c] = fma(sm_o[sg][r * 64u + dc + c], sm_alpha[sg][r], sm_s[sg][idx] * sv);
           }
+#endif
           subgroupBarrier();
         }
       }
@@ -344,6 +375,20 @@ void main() {
     }
 
     if (active_sg) {
+#if TELA_VK_ATTN_REG_ACCUM
+      [[unroll]] for (uint strip = 0u; strip < 4u; ++strip) {
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+          uint r = (lane >> 3u) + i * (sg_sz >> 3u);
+          uint qi = sg_q_base + r;
+          if (r < 16u && qi < pc.q_len) {
+            float inv_l = (sm_l[sg][r] > 0.0) ? (1.0 / sm_l[sg][r]) : 0.0;
+            vec2 o = accum[strip * 4u + i] * inv_l;
+            uint dst = seg_q_base + (qi * pc.q_heads + qh) * half_words + strip * 8u + (lane & 7u);
+            o_words[dst] = f32_to_bf16_bits(o.x) | (f32_to_bf16_bits(o.y) << 16u);
+          }
+        }
+      }
+#else
       for (uint idx = lane; idx < 16u * 32u; idx += sg_sz) {
         uint r = idx >> 5u;
         uint p = idx & 31u;
@@ -356,6 +401,7 @@ void main() {
               f32_to_bf16_bits(o0) | (f32_to_bf16_bits(o1) << 16u);
         }
       }
+#endif
     }
     barrier();
   }
