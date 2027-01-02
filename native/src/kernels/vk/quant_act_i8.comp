@@ -2,9 +2,12 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : require
 
 // Per-row dynamic symmetric BF16 -> INT8 quantization (mode 0) and fused ConvRot256 + INT8 quantization (mode 1).
-// Keeps LDS tiny (1 KiB) for maximum workgroup occupancy on RDNA3/NVIDIA GPUs.
+// Mode 1 runs 16 parallel 16-lane subgroups per row using a 16 KB per-subgroup SLM scratchpad on subgroup-16 GPUs
+// (0 bank conflicts, 0 spills, 1 workgroup barrier/row), executing ConvRot256 in exact Stage 1 -> 2 -> 3 -> 4 order
+// (bit-identical to the serial reference), with a single-pass register-cached fallback when subgroupSize != 16.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufIn { uint x_words[]; };
@@ -18,49 +21,97 @@ layout(push_constant) uniform Push {
 } pc;
 
 float lo_bf16(uint w) { return uintBitsToFloat((w & 0xFFFFu) << 16u); }
-float hi_bf16(uint w) { return uintBitsToFloat((w >> 16u) << 16u); }
+float hi_bf16(uint w) { return uintBitsToFloat(w & 0xFFFF0000u); }
 
-uint pack_4i8(float v0, float v1, float v2, float v3, float inv_s) {
-  int i0 = clamp(int(roundEven(v0 * inv_s)), -127, 127);
-  int i1 = clamp(int(roundEven(v1 * inv_s)), -127, 127);
-  int i2 = clamp(int(roundEven(v2 * inv_s)), -127, 127);
-  int i3 = clamp(int(roundEven(v3 * inv_s)), -127, 127);
-  return (uint(i0) & 0xFFu) | ((uint(i1) & 0xFFu) << 8u) | ((uint(i2) & 0xFFu) << 16u) | ((uint(i3) & 0xFFu) << 24u);
+uint pack_4i8(vec4 v, float inv_s) {
+  ivec4 q = clamp(ivec4(roundEven(v * inv_s)), ivec4(-127), ivec4(127));
+  return (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8u) | ((uint(q.z) & 0xFFu) << 16u) | ((uint(q.w) & 0xFFu) << 24u);
 }
 
 void h4(inout float a, inout float b, inout float c, inout float d) {
   float s = (a + b) + (c + d);
-  float na = s - 2.0 * d;
-  float nb = s - 2.0 * c;
-  float nc = s - 2.0 * b;
-  float nd = s - 2.0 * a;
-  a = na;
-  b = nb;
-  c = nc;
-  d = nd;
+  float na = s - 2.0 * d, nb = s - 2.0 * c, nc = s - 2.0 * b, nd = s - 2.0 * a;
+  a = na; b = nb; c = nc; d = nd;
+}
+
+void h4_v4(inout vec4 a, inout vec4 b, inout vec4 c, inout vec4 d) {
+  vec4 s = (a + b) + (c + d);
+  vec4 na = s - 2.0 * d, nb = s - 2.0 * c, nc = s - 2.0 * b, nd = s - 2.0 * a;
+  a = na; b = nb; c = nc; d = nd;
 }
 
 shared float s_sg[32];
-shared float s_rot[256];
+shared float s_rot[16][256]; // 16 KB: 16 independent per-subgroup 256-float scratchpads
+
+// Exact Stage 1 -> 2 -> 3 -> 4 ConvRot256 returning the 16 contiguous elements [lane*16 .. lane*16+15]
+// scaled by 0.0625 (= 1/16) in v0..v3.
+void convrot256_slm(uint g_in_u32, uint sg, uint lane, out vec4 v0, out vec4 v1, out vec4 v2, out vec4 v3) {
+  uint o = g_in_u32 + lane * 8u;
+  uint w0 = x_words[o + 0u], w1 = x_words[o + 1u], w2 = x_words[o + 2u], w3 = x_words[o + 3u];
+  uint w4 = x_words[o + 4u], w5 = x_words[o + 5u], w6 = x_words[o + 6u], w7 = x_words[o + 7u];
+  uint sb = lane * 16u;
+  s_rot[sg][sb + 0u]  = lo_bf16(w0); s_rot[sg][sb + 1u]  = hi_bf16(w0);
+  s_rot[sg][sb + 2u]  = lo_bf16(w1); s_rot[sg][sb + 3u]  = hi_bf16(w1);
+  s_rot[sg][sb + 4u]  = lo_bf16(w2); s_rot[sg][sb + 5u]  = hi_bf16(w2);
+  s_rot[sg][sb + 6u]  = lo_bf16(w3); s_rot[sg][sb + 7u]  = hi_bf16(w3);
+  s_rot[sg][sb + 8u]  = lo_bf16(w4); s_rot[sg][sb + 9u]  = hi_bf16(w4);
+  s_rot[sg][sb + 10u] = lo_bf16(w5); s_rot[sg][sb + 11u] = hi_bf16(w5);
+  s_rot[sg][sb + 12u] = lo_bf16(w6); s_rot[sg][sb + 13u] = hi_bf16(w6);
+  s_rot[sg][sb + 14u] = lo_bf16(w7); s_rot[sg][sb + 15u] = hi_bf16(w7);
+  subgroupBarrier();
+
+  // Read column `lane` across 16 rows with ConvRot Stage 2 (0, 32, 16, 48) ordering.
+  vec4 a = vec4(s_rot[sg][lane + 0u],   s_rot[sg][lane + 32u],  s_rot[sg][lane + 16u],  s_rot[sg][lane + 48u]);
+  vec4 b = vec4(s_rot[sg][lane + 64u],  s_rot[sg][lane + 96u],  s_rot[sg][lane + 80u],  s_rot[sg][lane + 112u]);
+  vec4 c = vec4(s_rot[sg][lane + 128u], s_rot[sg][lane + 160u], s_rot[sg][lane + 144u], s_rot[sg][lane + 176u]);
+  vec4 d = vec4(s_rot[sg][lane + 192u], s_rot[sg][lane + 224u], s_rot[sg][lane + 208u], s_rot[sg][lane + 240u]);
+  // Stage 1 (stride 64) then Stage 2 (stride 16, swapped 32/16).
+  h4_v4(a, b, c, d);
+  h4(a.x, a.y, a.z, a.w);
+  h4(b.x, b.y, b.z, b.w);
+  h4(c.x, c.y, c.z, c.w);
+  h4(d.x, d.y, d.z, d.w);
+  subgroupBarrier();
+
+  // Write transposed back to SLM, then read contiguous row [lane*16 .. lane*16+15].
+  s_rot[sg][lane + 0u]   = a.x; s_rot[sg][lane + 32u]  = a.y; s_rot[sg][lane + 16u]  = a.z; s_rot[sg][lane + 48u]  = a.w;
+  s_rot[sg][lane + 64u]  = b.x; s_rot[sg][lane + 96u]  = b.y; s_rot[sg][lane + 80u]  = b.z; s_rot[sg][lane + 112u] = b.w;
+  s_rot[sg][lane + 128u] = c.x; s_rot[sg][lane + 160u] = c.y; s_rot[sg][lane + 144u] = c.z; s_rot[sg][lane + 176u] = c.w;
+  s_rot[sg][lane + 192u] = d.x; s_rot[sg][lane + 224u] = d.y; s_rot[sg][lane + 208u] = d.z; s_rot[sg][lane + 240u] = d.w;
+  subgroupBarrier();
+
+  v0 = vec4(s_rot[sg][sb + 0u],  s_rot[sg][sb + 1u],  s_rot[sg][sb + 2u],  s_rot[sg][sb + 3u]);
+  v1 = vec4(s_rot[sg][sb + 4u],  s_rot[sg][sb + 5u],  s_rot[sg][sb + 6u],  s_rot[sg][sb + 7u]);
+  v2 = vec4(s_rot[sg][sb + 8u],  s_rot[sg][sb + 9u],  s_rot[sg][sb + 10u], s_rot[sg][sb + 11u]);
+  v3 = vec4(s_rot[sg][sb + 12u], s_rot[sg][sb + 13u], s_rot[sg][sb + 14u], s_rot[sg][sb + 15u]);
+  // Stage 3 (stride 4) then Stage 4 (stride 1).
+  h4_v4(v0, v1, v2, v3);
+  h4(v0.x, v0.y, v0.z, v0.w);
+  h4(v1.x, v1.y, v1.z, v1.w);
+  h4(v2.x, v2.y, v2.z, v2.w);
+  h4(v3.x, v3.y, v3.z, v3.w);
+  v0 *= 0.0625; v1 *= 0.0625; v2 *= 0.0625; v3 *= 0.0625;
+  subgroupBarrier();
+}
 
 void convrot256_in_lds(uint tid) {
   if (tid < 64u) {
-    h4(s_rot[tid], s_rot[tid + 64u], s_rot[tid + 128u], s_rot[tid + 192u]);
+    h4(s_rot[0][tid], s_rot[0][tid + 64u], s_rot[0][tid + 128u], s_rot[0][tid + 192u]);
   }
   barrier();
   if (tid < 64u) {
     uint b0 = (tid >> 4u) * 64u + (tid & 15u);
-    h4(s_rot[b0], s_rot[b0 + 32u], s_rot[b0 + 16u], s_rot[b0 + 48u]);
+    h4(s_rot[0][b0], s_rot[0][b0 + 32u], s_rot[0][b0 + 16u], s_rot[0][b0 + 48u]);
   }
   barrier();
   if (tid < 64u) {
     uint b0 = (tid >> 2u) * 16u + (tid & 3u);
-    h4(s_rot[b0], s_rot[b0 + 4u], s_rot[b0 + 8u], s_rot[b0 + 12u]);
+    h4(s_rot[0][b0], s_rot[0][b0 + 4u], s_rot[0][b0 + 8u], s_rot[0][b0 + 12u]);
   }
   barrier();
   if (tid < 64u) {
     uint b0 = tid * 4u;
-    h4(s_rot[b0], s_rot[b0 + 1u], s_rot[b0 + 2u], s_rot[b0 + 3u]);
+    h4(s_rot[0][b0], s_rot[0][b0 + 1u], s_rot[0][b0 + 2u], s_rot[0][b0 + 3u]);
   }
   barrier();
 }
@@ -95,12 +146,78 @@ void main() {
     for (uint q = tid; q < quads; q += 256u) {
       uint w0 = x_words[in_row + q * 2u];
       uint w1 = x_words[in_row + q * 2u + 1u];
-      q_words[out_row + q] = pack_4i8(lo_bf16(w0), hi_bf16(w0), lo_bf16(w1), hi_bf16(w1), inv_s);
+      q_words[out_row + q] = pack_4i8(vec4(lo_bf16(w0), hi_bf16(w0), lo_bf16(w1), hi_bf16(w1)), inv_s);
     }
     return;
   }
 
   uint n_grp = pc.cols >> 8u;
+  if (gl_SubgroupSize == 16u) {
+    uint sg = tid >> 4u;    // 0..15: 16 groups of 256 in parallel
+    uint lane = tid & 15u;  // 0..15
+    float rmax = 0.0;
+
+    if (n_grp <= 64u) {
+      vec4 ra[4], rb[4], rc[4], rd[4];
+      [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+        uint g = sg + it * 16u;
+        if (g < n_grp) {
+          vec4 v0, v1, v2, v3;
+          convrot256_slm(in_row + (g << 7u), sg, lane, v0, v1, v2, v3);
+          ra[it] = v0; rb[it] = v1; rc[it] = v2; rd[it] = v3;
+          vec4 m = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+          rmax = max(rmax, max(max(m.x, m.y), max(m.z, m.w)));
+        }
+      }
+      float sg_max = subgroupMax(rmax);
+      if (subgroupElect()) s_sg[gl_SubgroupID] = sg_max;
+      barrier();
+      float tot_max = 0.0;
+      for (uint s = 0u; s < gl_NumSubgroups; ++s) tot_max = max(tot_max, s_sg[s]);
+      float sc = (tot_max > 0.0) ? (tot_max * (1.0 / 127.0)) : 1.0;
+      float inv_s = (tot_max > 0.0) ? (127.0 / tot_max) : 0.0;
+      if (tid == 0u) scales[row] = sc;
+
+      [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+        uint g = sg + it * 16u;
+        if (g < n_grp) {
+          uint ob = out_row + (g << 6u) + lane * 4u;
+          q_words[ob + 0u] = pack_4i8(ra[it], inv_s);
+          q_words[ob + 1u] = pack_4i8(rb[it], inv_s);
+          q_words[ob + 2u] = pack_4i8(rc[it], inv_s);
+          q_words[ob + 3u] = pack_4i8(rd[it], inv_s);
+        }
+      }
+    } else {
+      for (uint g = sg; g < n_grp; g += 16u) {
+        vec4 v0, v1, v2, v3;
+        convrot256_slm(in_row + (g << 7u), sg, lane, v0, v1, v2, v3);
+        vec4 m = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+        rmax = max(rmax, max(max(m.x, m.y), max(m.z, m.w)));
+      }
+      float sg_max = subgroupMax(rmax);
+      if (subgroupElect()) s_sg[gl_SubgroupID] = sg_max;
+      barrier();
+      float tot_max = 0.0;
+      for (uint s = 0u; s < gl_NumSubgroups; ++s) tot_max = max(tot_max, s_sg[s]);
+      float sc = (tot_max > 0.0) ? (tot_max * (1.0 / 127.0)) : 1.0;
+      float inv_s = (tot_max > 0.0) ? (127.0 / tot_max) : 0.0;
+      if (tid == 0u) scales[row] = sc;
+
+      for (uint g = sg; g < n_grp; g += 16u) {
+        vec4 v0, v1, v2, v3;
+        convrot256_slm(in_row + (g << 7u), sg, lane, v0, v1, v2, v3);
+        uint ob = out_row + (g << 6u) + lane * 4u;
+        q_words[ob + 0u] = pack_4i8(v0, inv_s);
+        q_words[ob + 1u] = pack_4i8(v1, inv_s);
+        q_words[ob + 2u] = pack_4i8(v2, inv_s);
+        q_words[ob + 3u] = pack_4i8(v3, inv_s);
+      }
+    }
+    return;
+  }
+
+  // Portable fallback when subgroupSize != 16.
   float rmax = 0.0;
   if (n_grp <= 16u) {
     float reg_v[16];
@@ -108,12 +225,12 @@ void main() {
       uint base_u32 = in_row + (g << 7u);
       if (tid < 128u) {
         uint pk = x_words[base_u32 + tid];
-        s_rot[tid * 2u] = lo_bf16(pk);
-        s_rot[tid * 2u + 1u] = hi_bf16(pk);
+        s_rot[0][tid * 2u] = lo_bf16(pk);
+        s_rot[0][tid * 2u + 1u] = hi_bf16(pk);
       }
       barrier();
       convrot256_in_lds(tid);
-      float rv = s_rot[tid] * 0.0625;
+      float rv = s_rot[0][tid] * 0.0625;
       reg_v[g] = rv;
       rmax = max(rmax, abs(rv));
       barrier();
@@ -141,12 +258,12 @@ void main() {
       uint base_u32 = in_row + (g << 7u);
       if (tid < 128u) {
         uint pk = x_words[base_u32 + tid];
-        s_rot[tid * 2u] = lo_bf16(pk);
-        s_rot[tid * 2u + 1u] = hi_bf16(pk);
+        s_rot[0][tid * 2u] = lo_bf16(pk);
+        s_rot[0][tid * 2u + 1u] = hi_bf16(pk);
       }
       barrier();
       convrot256_in_lds(tid);
-      rmax = max(rmax, abs(s_rot[tid] * 0.0625));
+      rmax = max(rmax, abs(s_rot[0][tid] * 0.0625));
       barrier();
     }
     float sg_max = subgroupMax(rmax);
@@ -162,12 +279,12 @@ void main() {
       uint base_u32 = in_row + (g << 7u);
       if (tid < 128u) {
         uint pk = x_words[base_u32 + tid];
-        s_rot[tid * 2u] = lo_bf16(pk);
-        s_rot[tid * 2u + 1u] = hi_bf16(pk);
+        s_rot[0][tid * 2u] = lo_bf16(pk);
+        s_rot[0][tid * 2u + 1u] = hi_bf16(pk);
       }
       barrier();
       convrot256_in_lds(tid);
-      uint q0 = uint(clamp(int(roundEven(s_rot[tid] * 0.0625 * inv_s)), -127, 127)) & 0xFFu;
+      uint q0 = uint(clamp(int(roundEven(s_rot[0][tid] * 0.0625 * inv_s)), -127, 127)) & 0xFFu;
       uint q1 = subgroupShuffleXor(q0, 1u);
       uint q2 = subgroupShuffleXor(q0, 2u);
       uint q3 = subgroupShuffleXor(q0, 3u);

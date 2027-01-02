@@ -308,10 +308,12 @@ void test_rope(Context& ctx, Kernels& k, std::mt19937& rng) {
   check_close_bf16("rope_neox_bf16 (K partial)", k_got, k_ref, 0.03, 0.005);
 }
 
+float g_attn_amp = 1.0f;
+
 void test_attn(Context& ctx, Kernels& k, std::mt19937& rng, int q_len, int kv_len, int q_heads, int kv_heads,
                int head_dim, bool causal, const char* label) {
-  const auto q = rand_bf16(rng, std::size_t(q_len) * q_heads * head_dim, -1.0f, 1.0f);
-  const auto kk = rand_bf16(rng, std::size_t(kv_len) * kv_heads * head_dim, -1.0f, 1.0f);
+  const auto q = rand_bf16(rng, std::size_t(q_len) * q_heads * head_dim, -g_attn_amp, g_attn_amp);
+  const auto kk = rand_bf16(rng, std::size_t(kv_len) * kv_heads * head_dim, -g_attn_amp, g_attn_amp);
   const auto v = rand_bf16(rng, std::size_t(kv_len) * kv_heads * head_dim, -1.0f, 1.0f);
   const double scale = 1.0 / std::sqrt(double(head_dim));
   const int group = q_heads / kv_heads;
@@ -650,8 +652,65 @@ void test_batch_parity(Context& ctx, Kernels& k, std::mt19937& rng) {
   std::printf("  PASS %-32s bit-exact\n", "batch vs sequential parity");
 }
 
+void test_gemm_int8_xmx(Context& ctx, Kernels& k, std::mt19937& rng) {
+  if (!k.has_xmx_int8()) { std::printf("  SKIP gemm_int8_xmx\n"); return; }
+  const int cases[][3] = {{64, 64, 64}, {8, 16, 32}, {65, 66, 96}, {127, 130, 256}, {129, 254, 160}, {71, 18, 512}, {300, 418, 1024}, {133, 1026, 5376}};
+  for (const auto& d : cases) {
+    const int m = d[0], n = d[1], kk = d[2];
+    for (const bool wb : {false, true}) {
+      const auto a = rand_i8(rng, std::size_t(m) * kk); const auto b = rand_i8(rng, std::size_t(n) * kk);
+      const auto as = rand_f32(rng, std::size_t(m), 0.005f, 0.02f); const auto ws = rand_f32(rng, std::size_t(n), 0.005f, 0.02f);
+      const auto bias = rand_bf16(rng, std::size_t(n), -0.5f, 0.5f);
+      Buffer da(ctx, a.size(), MemoryUsage::device_local), db(ctx, b.size(), MemoryUsage::device_local), das(ctx, as.size() * 4, MemoryUsage::device_local),
+          dws(ctx, ws.size() * 4, MemoryUsage::device_local), dbias(ctx, bias.size() * 2, MemoryUsage::device_local), dc(ctx, std::size_t(m) * n * 2, MemoryUsage::device_local);
+      da.upload(ctx, a.data(), a.size()); db.upload(ctx, b.data(), b.size()); das.upload(ctx, as.data(), as.size() * 4); dws.upload(ctx, ws.data(), ws.size() * 4); dbias.upload(ctx, bias.data(), bias.size() * 2);
+      k.gemm_int8_coop(ctx, da, db, das, dws, wb ? &dbias : nullptr, dc, m, n, kk);
+      std::vector<std::uint16_t> got(std::size_t(m) * n); dc.download(ctx, got.data(), got.size() * 2);
+      std::size_t bad = 0;
+      for (int r = 0; r < m; ++r) for (int c = 0; c < n; ++c) {
+        std::int64_t acc = 0; for (int i = 0; i < kk; ++i) acc += std::int64_t(a[std::size_t(r) * kk + i]) * b[std::size_t(c) * kk + i];
+        const double want = double(acc) * as[std::size_t(r)] * ws[std::size_t(c)] + (wb ? unpack_bf16(bias[std::size_t(c)]) : 0.0);
+        if (std::abs(double(unpack_bf16(got[std::size_t(r) * n + c])) - want) > std::max(1e-3, std::abs(want) * 0.0045)) ++bad;
+      }
+      std::printf("  gemm_int8_xmx %dx%dx%d%s: %zu wrong of %d\n", m, n, kk, wb ? "+bias" : "", bad, m * n);
+      check_cond(bad == 0, "gemm_int8_xmx wrong values");
+    }
+  }
+  constexpr int m = 2048, n = 5376, kk = 5376;
+  Buffer dbf(ctx, std::size_t(m) * kk * 2, MemoryUsage::device_local), da(ctx, std::size_t(m) * kk, MemoryUsage::device_local), db(ctx, std::size_t(n) * kk, MemoryUsage::device_local),
+      das(ctx, m * 4, MemoryUsage::device_local), dws(ctx, n * 4, MemoryUsage::device_local), dc(ctx, std::size_t(m) * n * 2, MemoryUsage::device_local);
+  for (Buffer* x : {&dbf, &da, &db, &das, &dws}) x->fill_zero(ctx);
+  tela::vk::Timer t(ctx);
+  for (int it = 0; it < 12; ++it) { tela::vk::Batch batch(ctx); k.record_gemm_int8_coop(batch, tela::vk_ops::whole(da), tela::vk_ops::whole(db), tela::vk_ops::whole(das), tela::vk_ops::whole(dws), nullptr, tela::vk_ops::whole(dc), m, n, kk); batch.submit(); }
+  double sum_ms = 0.0;
+  for (int it = 0; it < 8; ++it) { tela::vk::Batch batch(ctx, &t); k.record_gemm_int8_coop(batch, tela::vk_ops::whole(da), tela::vk_ops::whole(db), tela::vk_ops::whole(das), tela::vk_ops::whole(dws), nullptr, tela::vk_ops::whole(dc), m, n, kk); batch.submit(); sum_ms += t.elapsed_ms(); }
+  const double ms = sum_ms / 8.0; std::printf("  BENCH xmx int8 %dx%dx%d: %.2f ms = %.1f TOPS\n", m, n, kk, ms, 2.0 * m * n * kk / ms / 1e9);
+}
+
 void test_gemm_int8_coop(Context& ctx, Kernels& k, std::mt19937& rng) {
-  if (!k.has_coop_mat_int8()) {
+  std::mt19937 own_rng(777);
+  test_gemm_int8_xmx(ctx, k, own_rng);
+  test_attn(ctx, k, own_rng, 64, 64, 2, 2, 128, false, "xmx attn 64x64");
+  test_attn(ctx, k, own_rng, 1, 1, 2, 1, 128, false, "xmx attn 1x1");
+  test_attn(ctx, k, own_rng, 71, 97, 4, 2, 128, false, "xmx attn 71x97 gqa");
+  test_attn(ctx, k, own_rng, 97, 97, 4, 4, 128, true, "xmx attn causal 97x97");
+  test_attn(ctx, k, own_rng, 130, 513, 2, 2, 128, false, "xmx attn 130x513");
+  g_attn_amp = 14.0f;  // scores spread over hundreds of powers of two: the moving reference has to work
+  test_attn(ctx, k, own_rng, 97, 513, 2, 2, 128, false, "xmx attn sharp 97x513");
+  test_attn(ctx, k, own_rng, 129, 129, 4, 2, 128, true, "xmx attn sharp causal");
+  g_attn_amp = 1.0f;
+  {
+    constexpr int len = 4096, heads = 56, hd = 128;
+    Buffer q(ctx, std::size_t(len) * heads * hd * 2, MemoryUsage::device_local), kb(ctx, q.size_bytes(), MemoryUsage::device_local), v(ctx, q.size_bytes(), MemoryUsage::device_local), o(ctx, q.size_bytes(), MemoryUsage::device_local);
+    for (Buffer* x : {&q, &kb, &v}) x->fill_zero(ctx);
+    tela::vk::Timer t(ctx);
+    for (int it = 0; it < 2; ++it) { tela::vk::Batch batch(ctx); k.record_attn_bf16(batch, tela::vk_ops::whole(q), tela::vk_ops::whole(kb), tela::vk_ops::whole(v), tela::vk_ops::whole(o), {len, len, heads, heads, hd, 0.0f, false}); batch.submit(); }
+    double sum_ms = 0.0;
+    for (int it = 0; it < 3; ++it) { tela::vk::Batch batch(ctx, &t); k.record_attn_bf16(batch, tela::vk_ops::whole(q), tela::vk_ops::whole(kb), tela::vk_ops::whole(v), tela::vk_ops::whole(o), {len, len, heads, heads, hd, 0.0f, false}); batch.submit(); sum_ms += t.elapsed_ms(); }
+    const double ms = sum_ms / 3.0;
+    std::printf("  BENCH attn d128 %d tokens x %d heads: %.1f ms = %.1f TFLOPS\n", len, heads, ms, 4.0 * len * len * heads * hd / ms / 1e9);
+  }
+  if (!k.has_coop_mat_int8() && !k.has_xmx_int8()) {
     std::printf("  SKIP gemm_int8_coop (not supported on device)\n");
     return;
   }
@@ -1782,9 +1841,9 @@ void test_opt_wave_kernels(Context& ctx, Kernels& k, std::mt19937& rng) {
     check_close_bf16("gemm_int8 W8A8 cached proj2", g2, r2, 0.12, 0.02);
   }
 
-  // 2. Fused ConvRot256 + INT8 quant + W8A8 GEMM vs explicit convrot256 + gemm_int8.
-  {
-    constexpr int m = 64, n = 64, kk = 256;
+  // 2. Fused ConvRot256 + INT8 quant + W8A8 GEMM vs explicit convrot256 + gemm_int8 (single & multi-group).
+  for (int kk : {256, 5376}) {
+    constexpr int m = 64, n = 64;
     const auto a = rand_bf16(rng, std::size_t(m) * kk, -1.0f, 1.0f);
     std::vector<std::int8_t> b(std::size_t(n) * kk);
     std::uniform_int_distribution<int> di8(-110, 110);
@@ -1817,7 +1876,8 @@ void test_opt_wave_kernels(Context& ctx, Kernels& k, std::mt19937& rng) {
         ref[std::size_t(r) * n + c] = acc * double(sc[c]);
       }
     }
-    check_close_bf16("gemm_int8_convrot 64x64x256", got, ref, 0.5, 0.025);
+    check_close_bf16(kk == 256 ? "gemm_int8_convrot 64x64x256" : "gemm_int8_convrot 64x64x5376", got, ref,
+                     kk == 256 ? 0.5 : 3.0, 0.025);
   }
 
   // 3. Skinny-M GEMM (m=1 and m=4) across BF16, INT8, INT4, NVFP4.
@@ -2637,6 +2697,137 @@ int main(int argc, char** argv) {
   test_attn(ctx, kernels, rng, 65, 65, 4, 2, 64, true, "attn_bf16 tiled 65x65 d=64");
   test_batch_parity(ctx, kernels, rng);
   test_determinism_and_errors(ctx, kernels, rng);
+  {
+    std::mt19937 xmx_rng(0xB70u);
+    test_gemm_bf16(ctx, kernels, xmx_rng, 300, 418, 96, true, "gemm_bf16 300x418x96+bias");
+    test_attn(ctx, kernels, xmx_rng, 130, 513, 2, 2, 64, false, "xmx attn d64 130x513");
+    g_attn_amp = 14.0f;
+    test_attn(ctx, kernels, xmx_rng, 97, 513, 2, 2, 64, false, "xmx attn d64 sharp 97x513");
+    test_attn(ctx, kernels, xmx_rng, 129, 129, 4, 2, 64, true, "xmx attn d64 sharp causal");
+    g_attn_amp = 1.0f;
+
+    // Spark XMX d128 oracle (BR=64 block routing, non-causal + causal + GQA + odd lengths).
+    auto test_spark_xmx = [&](int q_len, int kv_len, int q_heads, int kv_heads, bool causal, float topk,
+                              const char* label) {
+      constexpr int hd = 128;
+      constexpr int tile = 64;
+      const auto q = rand_bf16(xmx_rng, std::size_t(q_len) * q_heads * hd, -1.5f, 1.5f);
+      const auto kk = rand_bf16(xmx_rng, std::size_t(kv_len) * kv_heads * hd, -1.5f, 1.5f);
+      const auto v = rand_bf16(xmx_rng, std::size_t(kv_len) * kv_heads * hd, -1.0f, 1.0f);
+      const double scale = 1.0 / std::sqrt(double(hd));
+      const int group = q_heads / kv_heads;
+      const int total_tiles = (kv_len + tile - 1) / tile;
+      const int topk_tiles = std::max(1, static_cast<int>(std::ceil(double(topk) * double(total_tiles))));
+      const int diag = (kv_len >= q_len) ? (kv_len - q_len) : 0;
+
+      // Compute BF16-rounded K tile means matching spark_k_means.comp.
+      std::vector<double> k_means(std::size_t(kv_heads) * total_tiles * hd, 0.0);
+      for (int kh = 0; kh < kv_heads; ++kh) {
+        for (int kt = 0; kt < total_tiles; ++kt) {
+          const int t0 = kt * tile;
+          const int t1 = std::min(kv_len, t0 + tile);
+          const double inv = 1.0 / double(t1 - t0);
+          for (int d = 0; d < hd; ++d) {
+            double s = 0.0;
+            for (int ki = t0; ki < t1; ++ki) s += double(unpack_bf16(kk[(std::size_t(ki) * kv_heads + kh) * hd + d]));
+            const std::uint16_t bf = pack_bf16(float(s * inv));
+            k_means[(std::size_t(kh) * total_tiles + kt) * hd + d] = double(unpack_bf16(bf));
+          }
+        }
+      }
+
+      std::vector<double> ref(q.size(), 0.0);
+      for (int qb = 0; qb < q_len; qb += 64) {
+        const int vq = std::min(64, q_len - qb);
+        const int last_q = qb + vq - 1;
+        const int wg_kv_lim = causal ? std::min(kv_len, last_q + diag + 1) : kv_len;
+        const int num_tiles = (wg_kv_lim + tile - 1) / tile;
+        const int keep = std::min(num_tiles, std::max(1, topk_tiles));
+        for (int qh = 0; qh < q_heads; ++qh) {
+          const int kh = qh / group;
+          std::array<double, hd> qm{};
+          for (int r = 0; r < vq; ++r)
+            for (int d = 0; d < hd; ++d) qm[d] += double(unpack_bf16(q[(std::size_t(qb + r) * q_heads + qh) * hd + d]));
+          for (int d = 0; d < hd; ++d) qm[d] /= double(vq);
+
+          std::vector<std::pair<double, int>> sc(static_cast<std::size_t>(num_tiles));
+          for (int kt = 0; kt < num_tiles; ++kt) {
+            double dot = 0.0;
+            for (int d = 0; d < hd; ++d) dot += qm[d] * k_means[(std::size_t(kh) * total_tiles + kt) * hd + d];
+            double s = dot * scale;
+            if (kt == 0) s = 1e38;
+            if (causal && kt + 1 == num_tiles) s = 1e38;
+            sc[std::size_t(kt)] = {s, kt};
+          }
+          std::vector<int> sel;
+          std::vector<bool> used(static_cast<std::size_t>(num_tiles), false);
+          for (int p = 0; p < keep; ++p) {
+            int bi = -1;
+            double bv = -1e300;
+            for (int kt = 0; kt < num_tiles; ++kt) {
+              if (!used[std::size_t(kt)] && sc[std::size_t(kt)].first > bv) { bv = sc[std::size_t(kt)].first; bi = kt; }
+            }
+            used[std::size_t(bi)] = true;
+            sel.push_back(bi);
+          }
+          std::sort(sel.begin(), sel.end());
+
+          for (int r = 0; r < vq; ++r) {
+            const int qi = qb + r;
+            const int rlim = causal ? std::min(kv_len, qi + diag + 1) : kv_len;
+            const std::size_t q_base = (std::size_t(qi) * q_heads + qh) * hd;
+            double mx = -1e300;
+            std::vector<std::pair<int, double>> ks;
+            for (int kt : sel) {
+              const int t0 = kt * tile;
+              const int t1 = std::min(rlim, t0 + tile);
+              for (int ki = t0; ki < t1; ++ki) {
+                double dot = 0.0;
+                const std::size_t kb = (std::size_t(ki) * kv_heads + kh) * hd;
+                for (int d = 0; d < hd; ++d) dot += double(unpack_bf16(q[q_base + d])) * double(unpack_bf16(kk[kb + d]));
+                const double sv = dot * scale;
+                mx = std::max(mx, sv);
+                ks.push_back({ki, sv});
+              }
+            }
+            double sum = 0.0;
+            for (auto& kvp : ks) { kvp.second = std::exp(kvp.second - mx); sum += kvp.second; }
+            for (int d = 0; d < hd; ++d) {
+              double acc = 0.0;
+              for (const auto& kvp : ks) acc += kvp.second * double(unpack_bf16(v[(std::size_t(kvp.first) * kv_heads + kh) * hd + d]));
+              ref[q_base + d] = sum > 0.0 ? acc / sum : 0.0;
+            }
+          }
+        }
+      }
+
+      Buffer dq(ctx, q.size() * 2u, MemoryUsage::device_local);
+      Buffer dk(ctx, kk.size() * 2u, MemoryUsage::device_local);
+      Buffer dv(ctx, v.size() * 2u, MemoryUsage::device_local);
+      Buffer dout(ctx, q.size() * 2u, MemoryUsage::device_local);
+      dq.upload(ctx, q.data(), q.size() * 2u);
+      dk.upload(ctx, kk.data(), kk.size() * 2u);
+      dv.upload(ctx, v.data(), v.size() * 2u);
+      tela::vk_ops::SparkParams sp{};
+      sp.enabled = true;
+      sp.topk = topk;
+      sp.tau = 1.0f;
+      sp.min_rows = 64;
+      sp.sink_first = true;
+      {
+        tela::vk::Batch bat(ctx);
+        kernels.record_attn_spark_bf16(bat, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                                       tela::vk_ops::whole(dout), {q_len, kv_len, q_heads, kv_heads, hd, 0.0f, causal},
+                                       sp);
+        bat.submit();
+      }
+      std::vector<std::uint16_t> got(ref.size());
+      dout.download(ctx, got.data(), got.size() * 2u);
+      check_close_bf16(label, got, ref, 0.02, 0.008);
+    };
+    test_spark_xmx(130, 513, 4, 2, false, 0.35f, "xmx spark d128 gqa 130x513");
+    test_spark_xmx(129, 320, 4, 4, true, 0.40f, "xmx spark d128 causal 129x320");
+  }
 
   std::printf("vk_ops OK (all oracle suites passed)\n");
   return 0;

@@ -1,0 +1,221 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_EXT_control_flow_attributes : require
+
+// Online-softmax attention for Intel XMX (Xe2), head_dim 64, subgroup 16.
+// 256 threads (16 subgroups x 8 queries = BM=128), BC=64 (2x32 sub-tiles per barrier pair), 32 KB SLM (2 WGs/Xe-core = 100%).
+// All 4 Q tiles (q0..q3) stay resident in registers for the entire K/V loop -> zero Q global reloads, 0 spills!
+// Needs q_len >= 8.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { uvec4 q_v4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufK { uvec4 k_v4[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { uvec4 v_v4[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { uint o_words[]; };
+
+layout(push_constant) uniform Push { uint q_len; uint kv_len; uint q_heads; uint kv_heads; uint head_dim; float scale; uint causal; } pc;
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
+#define MATB coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ROWS gl_CooperativeMatrixLayoutRowMajor
+#define COLS gl_CooperativeMatrixLayoutColumnMajor
+
+const uint BC = 64u;
+const uint HW = 32u;  // 64 bf16 = 32 uint32
+const uint HV = 8u;   // 64 bf16 = 8 uvec4
+const float LOG2E = 1.4426950408889634;
+const float NONE = -1e30;
+
+shared uvec4 s_k[BC * HV];  // 8 KB: K [64, 64] (stride 8 uvec4)
+shared uvec4 s_v[BC * HV];  // 8 KB: V^T [2][64, 32] (two 4 KB blocks, stride 4 uvec4 each)
+shared uvec4 s_p[16][64];   // 16 KB: per-subgroup scores [8, 32] f32 / P [8, 32] bf16 (stride 8 uvec4) -> 32 KB total
+
+uint bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return (u >> 16u) | 0x0040u;
+  return (u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u;
+}
+
+vec4 mask_vec4(vec4 v, uint base_k, uint lim) {
+  return vec4(
+    (base_k + 0u < lim) ? v.x : NONE,
+    (base_k + 1u < lim) ? v.y : NONE,
+    (base_k + 2u < lim) ? v.z : NONE,
+    (base_k + 3u < lim) ? v.w : NONE);
+}
+
+void main() {
+  uint q_block = gl_WorkGroupID.x * 128u, qh = gl_WorkGroupID.y, seg = gl_WorkGroupID.z;
+  if (q_block >= pc.q_len || qh >= pc.q_heads) return;
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint kh = qh / (pc.q_heads / pc.kv_heads);
+  float to_log2 = pc.scale * LOG2E;
+  uint q_base = seg * pc.q_len * pc.q_heads * HW, kv_base = seg * pc.kv_len * pc.kv_heads * HW;
+  uint diag = (pc.kv_len >= pc.q_len) ? (pc.kv_len - pc.q_len) : 0u;
+  uint last_q = min(pc.q_len - 1u, q_block + 127u);
+  uint group_limit = (pc.causal != 0u) ? min(pc.kv_len, last_q + diag + 1u) : pc.kv_len;
+
+  uint q0 = min(q_block + sg * 8u, pc.q_len - 8u);
+  uint q_step = pc.q_heads * HV;
+  uint q_at = (q_base >> 2u) + (q0 * pc.q_heads + qh) * HV;
+  uint kv_v4b = kv_base >> 2u;
+
+  // Keep all 4 Q tiles resident in registers for the entire K/V loop!
+  MATA q0m, q1m, q2m, q3m;
+  coopMatLoad(q0m, q_v4, q_at + 0u, q_step, ROWS);
+  coopMatLoad(q1m, q_v4, q_at + 2u, q_step, ROWS);
+  coopMatLoad(q2m, q_v4, q_at + 4u, q_step, ROWS);
+  coopMatLoad(q3m, q_v4, q_at + 6u, q_step, ROWS);
+
+  uint my_row = lane >> 1u;
+  uint my_half = lane & 1u;
+  uint row_lim = (pc.causal != 0u) ? min(pc.kv_len, q0 + my_row + diag + 1u) : pc.kv_len;
+  float ref_r = NONE, sum_r = 0.0;
+  ACC acc0 = ACC(0.0), acc1 = ACC(0.0), acc2 = ACC(0.0), acc3 = ACC(0.0);
+
+  for (uint k0 = 0u; k0 < group_limit; k0 += BC) {
+    // 1. Batch K and V global loads together, store s_k, transpose V -> V^T into s_v, then 1 barrier.
+    {
+      uint k_row0 = k0 + (tid >> 3u), k_row1 = k_row0 + 32u, k_col = tid & 7u;
+      uint half_v = sg >> 3u, sg_v = sg & 7u;
+      uint qg_v = sg_v >> 1u, d_blk = sg_v & 1u, k_sub = lane >> 2u, d_sub = lane & 3u;
+      uint d_v4 = d_blk * 4u + d_sub;
+      uint ki0 = k0 + half_v * 32u + qg_v * 8u + k_sub, ki1 = ki0 + 4u;
+      uvec4 tk0 = uvec4(0u), tk1 = uvec4(0u), v0 = uvec4(0u), v1 = uvec4(0u);
+      if (k0 + BC <= pc.kv_len) {
+        tk0 = k_v4[kv_v4b + (k_row0 * pc.kv_heads + kh) * HV + k_col];
+        tk1 = k_v4[kv_v4b + (k_row1 * pc.kv_heads + kh) * HV + k_col];
+        v0  = v_v4[kv_v4b + (ki0 * pc.kv_heads + kh) * HV + d_v4];
+        v1  = v_v4[kv_v4b + (ki1 * pc.kv_heads + kh) * HV + d_v4];
+      } else {
+        if (k_row0 < pc.kv_len) tk0 = k_v4[kv_v4b + (k_row0 * pc.kv_heads + kh) * HV + k_col];
+        if (k_row1 < pc.kv_len) tk1 = k_v4[kv_v4b + (k_row1 * pc.kv_heads + kh) * HV + k_col];
+        if (ki0 < pc.kv_len)    v0  = v_v4[kv_v4b + (ki0 * pc.kv_heads + kh) * HV + d_v4];
+        if (ki1 < pc.kv_len)    v1  = v_v4[kv_v4b + (ki1 * pc.kv_heads + kh) * HV + d_v4];
+      }
+      s_k[tid]        = tk0;
+      s_k[tid + 256u] = tk1;
+      bool odd1 = (k_sub & 1u) != 0u, odd2 = (k_sub & 2u) != 0u;
+      uint t0 = subgroupShuffleXor(odd1 ? v0.x : v0.y, 4u), t1 = subgroupShuffleXor(odd1 ? v0.z : v0.w, 4u);
+      uint a0 = odd1 ? t0 : v0.x, a1 = odd1 ? v0.y : t0, a2 = odd1 ? t1 : v0.z, a3 = odd1 ? v0.w : t1;
+      uint u0 = subgroupShuffleXor(odd2 ? a0 : a2, 8u), u1 = subgroupShuffleXor(odd2 ? a1 : a3, 8u);
+      uint w0 = odd2 ? u0 : a0, w1 = odd2 ? u1 : a1, w2 = odd2 ? a2 : u0, w3 = odd2 ? a3 : u1;
+      uint s0 = subgroupShuffleXor(odd1 ? v1.x : v1.y, 4u), s1 = subgroupShuffleXor(odd1 ? v1.z : v1.w, 4u);
+      uint r0 = odd1 ? s0 : v1.x, r1 = odd1 ? v1.y : s0, m0 = odd1 ? s1 : v1.z, m1 = odd1 ? v1.w : s1;
+      uint n0 = subgroupShuffleXor(odd2 ? r0 : m0, 8u), n1 = subgroupShuffleXor(odd2 ? r1 : m1, 8u);
+      uint z0 = odd2 ? n0 : r0, z1 = odd2 ? n1 : r1, z2 = odd2 ? m0 : n0, z3 = odd2 ? m1 : n1;
+      uint d_lo = d_blk * 32u + d_sub * 8u + k_sub * 2u;
+      uint v_base = half_v * 256u;
+      s_v[v_base + d_lo * 4u + qg_v] = uvec4((w0 & 0xFFFFu) | (w1 << 16u), (w2 & 0xFFFFu) | (w3 << 16u), (z0 & 0xFFFFu) | (z1 << 16u), (z2 & 0xFFFFu) | (z3 << 16u));
+      s_v[v_base + (d_lo + 1u) * 4u + qg_v] = uvec4((w0 >> 16u) | (w1 & 0xFFFF0000u), (w2 >> 16u) | (w3 & 0xFFFF0000u), (z0 >> 16u) | (z1 & 0xFFFF0000u), (z2 >> 16u) | (z3 & 0xFFFF0000u));
+    }
+    barrier();
+
+    // 2. Process 2 sub-tiles of 32 keys each inside the single barrier pair.
+    [[dont_unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
+      uint k_off = sub * 32u * HV;
+      ACC c0 = ACC(0.0), c1 = ACC(0.0);
+      MATB kb;
+      coopMatLoad(kb, s_k, k_off + 0u, HV, COLS);             c0 = coopMatMulAdd(q0m, kb, c0);
+      coopMatLoad(kb, s_k, k_off + 16u * HV + 0u, HV, COLS);  c1 = coopMatMulAdd(q0m, kb, c1);
+      coopMatLoad(kb, s_k, k_off + 2u, HV, COLS);             c0 = coopMatMulAdd(q1m, kb, c0);
+      coopMatLoad(kb, s_k, k_off + 16u * HV + 2u, HV, COLS);  c1 = coopMatMulAdd(q1m, kb, c1);
+      coopMatLoad(kb, s_k, k_off + 4u, HV, COLS);             c0 = coopMatMulAdd(q2m, kb, c0);
+      coopMatLoad(kb, s_k, k_off + 16u * HV + 4u, HV, COLS);  c1 = coopMatMulAdd(q2m, kb, c1);
+      coopMatLoad(kb, s_k, k_off + 6u, HV, COLS);             c0 = coopMatMulAdd(q3m, kb, c0);
+      coopMatLoad(kb, s_k, k_off + 16u * HV + 6u, HV, COLS);  c1 = coopMatMulAdd(q3m, kb, c1);
+
+      // 2-lanes-per-row parallel softmax in full s_p[sg][0..63] (stride 8 uvec4 -> only 2 subgroupBarriers!).
+      coopMatStore(c0, s_p[sg], 0u, 8u, ROWS);
+      coopMatStore(c1, s_p[sg], 4u, 8u, ROWS);
+      subgroupBarrier();
+
+      uint base_u = my_row * 8u + my_half * 4u;
+      vec4 v0 = uintBitsToFloat(s_p[sg][base_u + 0u]) * to_log2;
+      vec4 v1 = uintBitsToFloat(s_p[sg][base_u + 1u]) * to_log2;
+      vec4 v2 = uintBitsToFloat(s_p[sg][base_u + 2u]) * to_log2;
+      vec4 v3 = uintBitsToFloat(s_p[sg][base_u + 3u]) * to_log2;
+      if ((pc.causal != 0u) || (k0 + sub * 32u + 32u > pc.kv_len)) {
+        uint kb0 = k0 + sub * 32u + my_half * 16u;
+        v0 = mask_vec4(v0, kb0 +  0u, row_lim);
+        v1 = mask_vec4(v1, kb0 +  4u, row_lim);
+        v2 = mask_vec4(v2, kb0 +  8u, row_lim);
+        v3 = mask_vec4(v3, kb0 + 12u, row_lim);
+      }
+
+      vec4 mv = max(max(v0, v1), max(v2, v3));
+      float lmx = max(max(mv.x, mv.y), max(mv.z, mv.w));
+      float top = max(lmx, subgroupShuffleXor(lmx, 1u));
+      float alpha = 1.0;
+      if (ref_r == NONE) ref_r = top;
+      else if (top > ref_r + 40.0) { alpha = exp2(max(ref_r - top, -140.0)); ref_r = top; }
+      vec4 e0 = exp2(v0 - ref_r), e1 = exp2(v1 - ref_r), e2 = exp2(v2 - ref_r), e3 = exp2(v3 - ref_r);
+      uvec4 p0 = uvec4(
+        (floatBitsToUint(float(bfloat16_t(e0.x))) >> 16u) | (floatBitsToUint(float(bfloat16_t(e0.y))) & 0xFFFF0000u),
+        (floatBitsToUint(float(bfloat16_t(e0.z))) >> 16u) | (floatBitsToUint(float(bfloat16_t(e0.w))) & 0xFFFF0000u),
+        (floatBitsToUint(float(bfloat16_t(e1.x))) >> 16u) | (floatBitsToUint(float(bfloat16_t(e1.y))) & 0xFFFF0000u),
+        (floatBitsToUint(float(bfloat16_t(e1.z))) >> 16u) | (floatBitsToUint(float(bfloat16_t(e1.w))) & 0xFFFF0000u));
+      uvec4 p1 = uvec4(
+        (floatBitsToUint(float(bfloat16_t(e2.x))) >> 16u) | (floatBitsToUint(float(bfloat16_t(e2.y))) & 0xFFFF0000u),
+        (floatBitsToUint(float(bfloat16_t(e2.z))) >> 16u) | (floatBitsToUint(float(bfloat16_t(e2.w))) & 0xFFFF0000u),
+        (floatBitsToUint(float(bfloat16_t(e3.x))) >> 16u) | (floatBitsToUint(float(bfloat16_t(e3.y))) & 0xFFFF0000u),
+        (floatBitsToUint(float(bfloat16_t(e3.z))) >> 16u) | (floatBitsToUint(float(bfloat16_t(e3.w))) & 0xFFFF0000u));
+      float ps = (uintBitsToFloat(p0.x << 16u) + uintBitsToFloat(p0.x & 0xFFFF0000u))
+               + (uintBitsToFloat(p0.y << 16u) + uintBitsToFloat(p0.y & 0xFFFF0000u))
+               + (uintBitsToFloat(p0.z << 16u) + uintBitsToFloat(p0.z & 0xFFFF0000u))
+               + (uintBitsToFloat(p0.w << 16u) + uintBitsToFloat(p0.w & 0xFFFF0000u))
+               + (uintBitsToFloat(p1.x << 16u) + uintBitsToFloat(p1.x & 0xFFFF0000u))
+               + (uintBitsToFloat(p1.y << 16u) + uintBitsToFloat(p1.y & 0xFFFF0000u))
+               + (uintBitsToFloat(p1.z << 16u) + uintBitsToFloat(p1.z & 0xFFFF0000u))
+               + (uintBitsToFloat(p1.w << 16u) + uintBitsToFloat(p1.w & 0xFFFF0000u));
+      sum_r = sum_r * alpha + (ps + subgroupShuffleXor(ps, 1u));
+      s_p[sg][base_u + 0u] = p0;
+      s_p[sg][base_u + 1u] = p1;
+      ACC by_row;
+      [[unroll]] for (uint r = 0u; r < 8u; ++r) by_row[r] = subgroupBroadcast(alpha, r * 2u);
+      acc0 = acc0 * by_row; acc1 = acc1 * by_row; acc2 = acc2 * by_row; acc3 = acc3 * by_row;
+      subgroupBarrier();
+
+      uint v_off = sub * 256u;
+      [[dont_unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+        MATA pm;
+        coopMatLoad(pm, s_p[sg], ks * 4u, 8u, ROWS);
+        MATB vb;
+        uint vo = v_off + ks * 2u;
+        coopMatLoad(vb, s_v, 0u   + vo, 4u, COLS); acc0 = coopMatMulAdd(pm, vb, acc0);
+        coopMatLoad(vb, s_v, 64u  + vo, 4u, COLS); acc1 = coopMatMulAdd(pm, vb, acc1);
+        coopMatLoad(vb, s_v, 128u + vo, 4u, COLS); acc2 = coopMatMulAdd(pm, vb, acc2);
+        coopMatLoad(vb, s_v, 192u + vo, 4u, COLS); acc3 = coopMatMulAdd(pm, vb, acc3);
+      }
+      subgroupBarrier();
+    }
+    barrier();
+  }
+
+  float inv_r = (sum_r > 0.0) ? (1.0 / sum_r) : 0.0;
+  ACC inv_mat;
+  [[unroll]] for (uint r = 0u; r < 8u; ++r) inv_mat[r] = subgroupBroadcast(inv_r, r * 2u);
+  acc0 = acc0 * inv_mat; acc1 = acc1 * inv_mat; acc2 = acc2 * inv_mat; acc3 = acc3 * inv_mat;
+  #define STORE_ACC(idx, A) { \
+    coopMatStore(A, s_p[sg], 0u, 4u, ROWS); \
+    subgroupBarrier(); \
+    for (uint i = lane; i < 64u; i += 16u) { \
+      uint row = i >> 3u, w = i & 7u, oi = q0 + row; \
+      uvec4 vv = s_p[sg][row * 4u + (w >> 1u)]; \
+      float x0 = uintBitsToFloat((w & 1u) == 0u ? vv.x : vv.z); \
+      float x1 = uintBitsToFloat((w & 1u) == 0u ? vv.y : vv.w); \
+      o_words[q_base + (oi * pc.q_heads + qh) * HW + (idx) * 8u + w] = bf16_bits(x0) | (bf16_bits(x1) << 16u); \
+    } \
+    subgroupBarrier(); \
+  }
+  STORE_ACC(0u, acc0) STORE_ACC(1u, acc1) STORE_ACC(2u, acc2) STORE_ACC(3u, acc3)
+  #undef STORE_ACC
+}

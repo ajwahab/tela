@@ -6,8 +6,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -785,6 +787,12 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
   const int d = cfg_.hidden;
   const int inner = cfg_.inner;
   const int ffn = cfg_.ffn;
+  std::chrono::steady_clock::time_point prof_t0{};
+  if (ctx.profile_enabled()) {
+    ctx.wait_idle();
+    ctx.dump_profile("pre-h3");
+    prof_t0 = std::chrono::steady_clock::now();
+  }
 
   const float sigma_v = std::max(sigma, 1e-6f);
   const float t_v = 1.0f - std::clamp(sigma_v, 0.0f, 1.0f);
@@ -1270,7 +1278,7 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     const auto qnw = vk_ops::whole(blk.q_norm_w);
     const auto knw = vk_ops::whole(blk.k_norm_w);
     const auto n2w = vk_ops::whole(blk.norm2_w);
-    const bool split_subblocks = (l_total > 2048);
+    const bool split_subblocks = (l_total > 32768);
 
     std::optional<vk::Batch> b;
     b.emplace(ctx);
@@ -1402,6 +1410,16 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     sc.prev_output.reserve(out.size() + out_audio.size());
     sc.prev_output.insert(sc.prev_output.end(), out.begin(), out.end());
     sc.prev_output.insert(sc.prev_output.end(), out_audio.begin(), out_audio.end());
+  }
+
+  if (ctx.profile_enabled()) {
+    ctx.wait_idle();
+    const double wall_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_t0).count();
+    std::fprintf(stderr,
+                 "[tela:vk:h3] step wall=%.2f ms | l_total=%d (text=%d img=%d audio=%d) blocks=%zu d=%d inner=%d ffn=%d heads=%d hd=%d\n",
+                 wall_ms, l_total, l_text, l_img, l_audio, blocks_.size(), d, inner, ffn, cfg_.heads, cfg_.head_dim);
+    ctx.dump_profile("h3:step");
   }
 
   return {std::move(out), std::move(out_audio)};

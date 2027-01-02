@@ -839,6 +839,13 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
     if (still) break;
   }
 
+  if (ctx.profile_enabled()) {
+    ctx.wait_idle();
+    std::fprintf(stderr, "[tela:vk:vae_video] blocks=%zu d=%d ff=%d heads=%d hd=%d proj=%d chunks=%d tiles=%zu b_max=%d\n",
+                 blocks_.size(), cfg_.dim, cfg_.ff_dim, cfg_.heads, cfg_.head_dim, cfg_.proj_dim, num_chunks,
+                 tiles.size(), b_max);
+    ctx.dump_profile("h3:vae_video");
+  }
   const std::size_t total_pixels = std::size_t(emitted_frames) * frame_hw;
   std::vector<std::uint32_t> rgba(total_pixels);
   d_rgba.download(ctx, rgba.data(), total_pixels * sizeof(std::uint32_t));
