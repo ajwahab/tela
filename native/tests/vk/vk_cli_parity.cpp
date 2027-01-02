@@ -420,6 +420,10 @@ void test_unit_parsers() {
             "dpmpp_2m rejected on warmup blended windowing");
     require(!error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::er_sde, 6, s_avg); }).empty(),
             "er_sde rejected on average blended windowing");
+    require(!error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::unipc, 6, s_w); }).empty(),
+            "unipc rejected on warmup blended windowing");
+    require(error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::unipc, 6, s_pin); }).empty(),
+            "unipc allowed on pin windowing");
     require(error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::dpmpp_2m, 6, s_pin); }).empty(),
             "dpmpp_2m allowed on pin windowing");
     require(error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::res_2s, 6, s_w); }).empty(),
@@ -683,7 +687,7 @@ void test_cli_binary(const fs::path& bin) {
       const auto [code, out] = run_tela(bin, {"doctor", "--json", "--models", scratch.string()});
       require(code == 0 || code == 1, "doctor --json executed");
       const auto j = nlohmann::json::parse(out);
-      require(j.contains("samplers") && j["samplers"].size() == 10, "doctor --json lists all 10 samplers");
+      require(j.contains("samplers") && j["samplers"].size() == 11, "doctor --json lists all 11 samplers");
       require(j.contains("media") && j.contains("presets"), "doctor --json reports media & presets");
     }
     {

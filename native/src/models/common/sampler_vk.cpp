@@ -104,6 +104,63 @@ StepCoeffs dpmpp_2m_c(std::span<const float> sigmas, int step, double ss, double
   return make_c(cx, g * (1.0 + 1.0 / (2.0 * r)), -g / (2.0 * r));
 }
 
+double unipc_logsnr_step(double ss, double st) noexcept {
+  return std::log(((1.0 - st) * ss) / (st * (1.0 - ss)));
+}
+
+void unipc_bh2_b12(double h, double& b1, double& b2) noexcept {
+  if (std::fabs(h) < 5e-2) {
+    const double h2 = h * h;
+    b1 = 0.5 + h * (1.0 / 12.0 + h2 * (-1.0 / 720.0 + h2 * (1.0 / 30240.0)));
+    b2 = (1.0 / 3.0) +
+         h * (1.0 / 12.0 + h * (1.0 / 360.0 + h * (-1.0 / 720.0 + h * (-1.0 / 15120.0 + h * (1.0 / 30240.0)))));
+    return;
+  }
+  const double b = std::expm1(-h);
+  const double q = b / (-h) - 1.0;
+  b1 = q / b;
+  b2 = (2.0 * q / (-h) - 1.0) / b;
+}
+
+StepCoeffs unipc_c(std::span<const float> sigmas, int step, double ss, double st) {
+  if (ss > 1.0 || st > 1.0) throw std::runtime_error("sampler: unipc requires sigmas in [0, 1]");
+  if (ss == 1.0 || !(st < ss)) return euler_c(ss, st);
+  const double h = unipc_logsnr_step(ss, st);
+  if (!(h > 1e-12) || step < 1) return euler_c(ss, st);
+  const double sp1 = double(sigmas[static_cast<std::size_t>(step - 1)]);
+  if (!std::isfinite(sp1)) throw std::runtime_error("sampler: sigmas must be finite");
+  if (sp1 > 1.0) throw std::runtime_error("sampler: unipc requires sigmas in [0, 1]");
+  if (!(sp1 < 1.0 && sp1 > ss)) return euler_c(ss, st);
+  const double hp = unipc_logsnr_step(sp1, ss);
+  if (!(hp > 1e-12)) return euler_c(ss, st);
+  const double wp = 1.0 - ss / sp1;
+  double a0 = 0.5 * wp, a1 = -0.5 * wp, a2 = 0.0;
+  if (step >= 2) {
+    const double sp2 = double(sigmas[static_cast<std::size_t>(step - 2)]);
+    if (!std::isfinite(sp2)) throw std::runtime_error("sampler: sigmas must be finite");
+    if (sp2 > 1.0) throw std::runtime_error("sampler: unipc requires sigmas in [0, 1]");
+    if (sp2 < 1.0 && sp2 > sp1) {
+      const double hpp = unipc_logsnr_step(sp2, sp1);
+      if (hpp > 1e-12) {
+        const double rp = -hpp / hp;
+        double b1p = 0.0, b2p = 0.0;
+        unipc_bh2_b12(hp, b1p, b2p);
+        const double ap = (b2p - b1p) / (rp - 1.0);
+        const double c_slope = wp * (ap - 0.5) / rp;
+        const double c_diff = wp * (b1p - ap);
+        a0 = c_diff;
+        a1 = -(c_diff + c_slope);
+        a2 = c_slope;
+      }
+    }
+  }
+  const double ratio = st / ss;
+  const double weight = 1.0 - ratio;
+  const double r = -hp / h;
+  const double pred = 0.5 * weight / r;
+  return make_c(ratio, ratio * a0 + weight - pred, ratio * a1 + pred, ratio * a2);
+}
+
 double er_fn(double lam) noexcept { return lam * (std::exp(std::pow(lam, 0.3)) + 10.0); }
 
 StepCoeffs er_sde_c(std::span<const float> sigmas, int step, double st, float shift) {
@@ -212,7 +269,7 @@ Sampler parse_sampler_name(std::string_view raw) {
   }
   throw std::runtime_error("unknown --sampler '" + std::string(raw) +
                            "' (expected lcm, euler, piflow, res_multistep, res_2s, er_sde, euler_ancestral, "
-                           "dpmpp_2m, dpmpp_2m_sde, or dpmpp_3m_sde)");
+                           "dpmpp_2m, dpmpp_2m_sde, dpmpp_3m_sde, or unipc)");
 }
 
 std::string_view sampler_name(Sampler sampler) noexcept {
@@ -304,6 +361,7 @@ StepCoeffs compute_step_coeffs(Sampler sampler, std::span<const float> sigmas, i
     case Sampler::dpmpp_2m: return dpmpp_2m_c(sigmas, step, ss, st);
     case Sampler::dpmpp_2m_sde: return dpmpp_sde_c(sigmas, step, st, shift, false);
     case Sampler::dpmpp_3m_sde: return dpmpp_sde_c(sigmas, step, st, shift, true);
+    case Sampler::unipc: return unipc_c(sigmas, step, ss, st);
     case Sampler::lcm: break;
   }
   throw std::runtime_error("sampler: unknown sampler");

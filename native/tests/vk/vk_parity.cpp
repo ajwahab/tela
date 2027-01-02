@@ -34,7 +34,7 @@ void require(bool ok, const std::string& msg) {
   if (!ok) throw std::runtime_error(msg);
 }
 
-void test_all_10_samplers() {
+void test_all_11_samplers() {
   const auto sigmas = vk_model::build_shifted_schedule(6, 3.0f);
   require(sigmas.size() == 7 && sigmas.back() == 0.0f, "shifted_schedule length & terminal 0");
   for (std::size_t i = 1; i < sigmas.size(); ++i) {
@@ -95,7 +95,29 @@ void test_all_10_samplers() {
   std::vector<float> den = {1.0f, 2.0f, 3.0f, 4.0f};
   vk_model::apply_mask_output(clean.data(), mask.data(), den.data(), 4, 0.6f, 4);
   require(std::fabs(den[2] - 30.0f) < 1e-5f, "diff_diffusion threshold locks mask <= thr");
-  std::printf("  [ok] all 10 flow-matching samplers + mask/diff_diffusion\n");
+  {
+    const std::vector<float> u_sig = {1.0f, 0.85f, 0.6f, 0.35f, 0.15f, 0.0f};
+    const auto c0 = vk_model::compute_step_coeffs(vk_model::Sampler::unipc, u_sig, 0, 3.0f);
+    const auto c0_e = vk_model::compute_step_coeffs(vk_model::Sampler::euler, u_sig, 0, 3.0f);
+    require(std::fabs(c0.c_x - c0_e.c_x) < 1e-6f && std::fabs(c0.w0 - c0_e.w0) < 1e-6f && c0.w1 == 0.0f &&
+                c0.w2 == 0.0f,
+            "unipc step 0 falls back to euler");
+    const auto c1 = vk_model::compute_step_coeffs(vk_model::Sampler::unipc, u_sig, 1, 3.0f);
+    require(std::fabs(c1.c_x + c1.w0 + c1.w1 + c1.w2 - 1.0f) < 1e-5f && c1.c_eps == 0.0f,
+            "unipc step 1 partition of unity");
+    const auto c3 = vk_model::compute_step_coeffs(vk_model::Sampler::unipc, u_sig, 3, 3.0f);
+    require(std::fabs(c3.c_x + c3.w0 + c3.w1 + c3.w2 - 1.0f) < 1e-5f && c3.w2 != 0.0f && c3.c_eps == 0.0f,
+            "unipc step 3 BH2 2nd-order corrector active");
+    bool bad_threw = false;
+    try {
+      const std::vector<float> bad_sig = {1.2f, 0.5f, 0.0f};
+      (void)vk_model::compute_step_coeffs(vk_model::Sampler::unipc, bad_sig, 0, 1.0f);
+    } catch (const std::exception&) {
+      bad_threw = true;
+    }
+    require(bad_threw, "unipc rejects sigma > 1");
+  }
+  std::printf("  [ok] all 11 flow-matching samplers (incl. unipc) + mask/diff_diffusion\n");
 }
 
 void test_guidance_and_slg() {
@@ -702,7 +724,7 @@ int main() {
   const fs::path scratch = fs::temp_directory_path() / ("tela_vk_parity_" + std::to_string(os::process_id()));
   fs::create_directories(scratch);
   try {
-    test_all_10_samplers();
+    test_all_11_samplers();
     test_guidance_and_slg();
     test_refmod_v4_v5_roundtrip(scratch);
     test_av_latent_slice_and_stitch(scratch);

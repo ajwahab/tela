@@ -20,6 +20,7 @@ enum class Sampler : std::uint8_t {
   dpmpp_2m,
   dpmpp_2m_sde,
   dpmpp_3m_sde,
+  unipc,
 };
 
 inline constexpr std::pair<std::string_view, Sampler> k_sampler_names[] = {
@@ -33,6 +34,7 @@ inline constexpr std::pair<std::string_view, Sampler> k_sampler_names[] = {
     {"dpmpp_2m", Sampler::dpmpp_2m},
     {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde},
     {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde},
+    {"unipc", Sampler::unipc},
 };
 
 Sampler parse_sampler_name(std::string_view raw);
@@ -49,7 +51,8 @@ constexpr int sampler_history_count(Sampler sampler) noexcept {
     case Sampler::dpmpp_2m:
     case Sampler::dpmpp_2m_sde: return 1;
     case Sampler::er_sde:
-    case Sampler::dpmpp_3m_sde: return 2;
+    case Sampler::dpmpp_3m_sde:
+    case Sampler::unipc: return 2;
   }
   return 0;
 }
