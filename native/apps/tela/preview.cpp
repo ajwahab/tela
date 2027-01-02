@@ -304,14 +304,18 @@ bool make_clip_from_rgb(PreviewClip& clip, const std::uint8_t* rgb, int count, i
 bool capture_preview_clip(PreviewClip& clip, const tela_engine* engine, const tela_progress_event& ev) {
   clip.step = ev.step + 1;
   clip.steps = ev.steps;
+  const int channels = ev.latent_channels > 0 ? ev.latent_channels : k_latent_rgb_channels;
+#ifndef TELA_BACKEND_VULKAN
   const std::uint8_t* rgb = nullptr;
   int count = 0, w = 0, h = 0;
   float fps = 0.f;
-  const int channels = ev.latent_channels > 0 ? ev.latent_channels : k_latent_rgb_channels;
   if (engine && tela_get_preview_frames(engine, &rgb, &count, &w, &h, &fps) == 0 && rgb && count > 0 && w > 0 &&
       h > 0) {
     return make_clip_from_rgb(clip, rgb, count, w, h, fps);
   }
+#else
+  (void)engine;
+#endif
   if (ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
     return make_clip_from_rgb(clip, ev.decoded_rgb, 1, ev.decoded_w, ev.decoded_h, 0.f);
   }
@@ -323,6 +327,9 @@ bool capture_preview_clip(PreviewClip& clip, const tela_engine* engine, const te
   const std::size_t floats = std::size_t(channels) * std::size_t(t) * hw;
   std::vector<float> host(floats);
   if (ev.is_device) {
+#ifdef TELA_BACKEND_VULKAN
+    return false;
+#else
     auto stream = static_cast<cudaStream_t>(ev.cuda_stream);
     const cudaError_t copied =
         cudaMemcpyAsync(host.data(), ev.denoised, floats * sizeof(float), cudaMemcpyDeviceToHost, stream);
@@ -336,6 +343,7 @@ bool capture_preview_clip(PreviewClip& clip, const tela_engine* engine, const te
       (void)cudaGetLastError();
       return false;
     }
+#endif
   } else {
     std::memcpy(host.data(), ev.denoised, floats * sizeof(float));
   }
