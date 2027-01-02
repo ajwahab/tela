@@ -2178,11 +2178,410 @@ void test_opt_wave_kernels(Context& ctx, Kernels& k, std::mt19937& rng) {
       check_close_bf16(cs.name, got, ref, cs.tol_abs, cs.tol_rel);
     }
   }
+  // Test W4A4 INT8 cooperative-matrix path across group sizes 64, 128, 256 (with LoRA + bias + tail M/N).
+  for (int gs : {64, 128, 256}) {
+    const int m = 131, n = 134, kk = gs * 2, rank = 16;
+    if (!k.can_gemm_w4a4_i8(m, n, kk, gs)) continue;
+    const auto x = rand_bf16(rng, std::size_t(m) * kk, -1.2f, 1.2f);
+    const auto sm = rand_bf16(rng, std::size_t(kk), 0.5f, 1.5f);
+    std::uniform_int_distribution<int> s4(-8, 7);
+    std::vector<std::uint8_t> qw(std::size_t(n) * (kk / 2), 0);
+    for (int r = 0; r < n; ++r) {
+      for (int c = 0; c < kk; c += 2) {
+        const std::uint8_t lo = static_cast<std::uint8_t>(s4(rng)) & 0xFu;
+        const std::uint8_t hi = static_cast<std::uint8_t>(s4(rng)) & 0xFu;
+        qw[std::size_t(r) * (kk / 2) + (c / 2)] = static_cast<std::uint8_t>(lo | (hi << 4u));
+      }
+    }
+    const int gpr = kk / gs;
+    std::vector<std::uint16_t> ws_f16(std::size_t(n) * gpr);
+    std::vector<float> wc_f32(std::size_t(n), 1.0f);
+    for (int r = 0; r < n; ++r) {
+      float mx = 0.0f;
+      for (int g = 0; g < gpr; ++g) {
+        const float sv = std::uniform_real_distribution<float>(0.02f, 0.08f)(rng);
+        ws_f16[std::size_t(r) * gpr + g] = pack_fp16(sv);
+        mx = std::max(mx, std::abs(unpack_fp16(ws_f16[std::size_t(r) * gpr + g])));
+      }
+      wc_f32[std::size_t(r)] = mx > 0.0f ? (mx / 15.0f) : 1.0f;
+    }
+    const auto lt = rand_bf16(rng, std::size_t(m) * rank, -0.3f, 0.3f);
+    const auto lu = rand_bf16(rng, std::size_t(n) * rank, -0.3f, 0.3f);
+    const auto bias = rand_bf16(rng, std::size_t(n), -0.5f, 0.5f);
+
+    Buffer dx(ctx, x.size() * 2u, MemoryUsage::device_local);
+    Buffer dsm(ctx, sm.size() * 2u, MemoryUsage::device_local);
+    Buffer dxrot(ctx, x.size() * 2u, MemoryUsage::device_local);
+    Buffer dxi8(ctx, std::size_t(m) * kk, MemoryUsage::device_local);
+    Buffer dxsc(ctx, std::size_t(m) * sizeof(float), MemoryUsage::device_local);
+    Buffer dqw(ctx, qw.size(), MemoryUsage::device_local);
+    Buffer dws(ctx, ws_f16.size() * 2u, MemoryUsage::device_local);
+    Buffer dwc(ctx, wc_f32.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dlt(ctx, lt.size() * 2u, MemoryUsage::device_local);
+    Buffer dlu(ctx, lu.size() * 2u, MemoryUsage::device_local);
+    Buffer dbi(ctx, bias.size() * 2u, MemoryUsage::device_local);
+    Buffer dy_ref(ctx, std::size_t(m) * n * 2u, MemoryUsage::device_local);
+    Buffer dy_i8(ctx, std::size_t(m) * n * 2u, MemoryUsage::device_local);
+    dx.upload(ctx, x.data(), dx.size_bytes());
+    dsm.upload(ctx, sm.data(), dsm.size_bytes());
+    dqw.upload(ctx, qw.data(), dqw.size_bytes());
+    dws.upload(ctx, ws_f16.data(), dws.size_bytes());
+    dwc.upload(ctx, wc_f32.data(), dwc.size_bytes());
+    dlt.upload(ctx, lt.data(), dlt.size_bytes());
+    dlu.upload(ctx, lu.data(), dlu.size_bytes());
+    dbi.upload(ctx, bias.data(), dbi.size_bytes());
+
+    const auto sm_b = tela::vk_ops::whole(dsm);
+    const auto lt_b = tela::vk_ops::whole(dlt);
+    const auto lu_b = tela::vk_ops::whole(dlu);
+    const auto bi_b = tela::vk_ops::whole(dbi);
+    {
+      tela::vk::Batch bat(ctx);
+      k.record_hadamard_smooth_bf16(bat, tela::vk_ops::whole(dx), &sm_b, tela::vk_ops::whole(dxrot), m, kk, gs, true);
+      k.record_hadamard_quant_i8(bat, tela::vk_ops::whole(dx), &sm_b, tela::vk_ops::whole(dxi8),
+                                 tela::vk_ops::whole(dxsc), m, kk, gs);
+      bat.barrier();
+      k.record_gemm_w4a4_bf16(bat, tela::vk_ops::whole(dxrot), tela::vk_ops::whole(dqw), tela::vk_ops::whole(dws),
+                              &lt_b, &lu_b, &bi_b, tela::vk_ops::whole(dy_ref), m, n, kk, gs, rank, true);
+      k.record_gemm_w4a4_i8(bat, tela::vk_ops::whole(dxi8), tela::vk_ops::whole(dxsc), tela::vk_ops::whole(dqw),
+                            tela::vk_ops::whole(dws), tela::vk_ops::whole(dwc), &lt_b, &lu_b, &bi_b,
+                            tela::vk_ops::whole(dy_i8), m, n, kk, gs, rank);
+      bat.submit();
+    }
+    std::vector<std::uint16_t> ref_bf(std::size_t(m) * n), got_bf(std::size_t(m) * n);
+    dy_ref.download(ctx, ref_bf.data(), ref_bf.size() * 2u);
+    dy_i8.download(ctx, got_bf.data(), got_bf.size() * 2u);
+    std::vector<double> ref_d(ref_bf.size());
+    for (std::size_t i = 0; i < ref_bf.size(); ++i) ref_d[i] = double(unpack_bf16(ref_bf[i]));
+    char lbl[64];
+    std::snprintf(lbl, sizeof(lbl), "gemm_w4a4_i8 gs=%d 131x134", gs);
+    check_close_bf16(lbl, got_bf, ref_d, 0.25, 0.012);
+  }
+  // Test fused swiglu_quant_i8 (mode 0 plain and mode 1 ConvRot256) vs separate swiglu + quant_act_i8.
+  for (bool convrot : {false, true}) {
+    const int m = 67, ffn = 512;
+    const auto gu = rand_bf16(rng, std::size_t(m) * ffn * 2u, -1.5f, 1.5f);
+    Buffer dgu(ctx, gu.size() * 2u, MemoryUsage::device_local);
+    Buffer dmid(ctx, std::size_t(m) * ffn * 2u, MemoryUsage::device_local);
+    Buffer dq_ref(ctx, std::size_t(m) * ffn, MemoryUsage::device_local);
+    Buffer ds_ref(ctx, std::size_t(m) * sizeof(float), MemoryUsage::device_local);
+    Buffer dq_fus(ctx, std::size_t(m) * ffn, MemoryUsage::device_local);
+    Buffer ds_fus(ctx, std::size_t(m) * sizeof(float), MemoryUsage::device_local);
+    dgu.upload(ctx, gu.data(), dgu.size_bytes());
+    {
+      tela::vk::Batch bat(ctx);
+      k.record_swiglu_bf16(bat, tela::vk_ops::whole(dgu), tela::vk_ops::whole(dmid), m, ffn);
+      bat.barrier();
+      k.record_quant_act_i8(bat, tela::vk_ops::whole(dmid), tela::vk_ops::whole(dq_ref), tela::vk_ops::whole(ds_ref), m,
+                            ffn, convrot);
+      k.record_swiglu_quant_i8(bat, tela::vk_ops::whole(dgu), tela::vk_ops::whole(dq_fus), tela::vk_ops::whole(ds_fus),
+                               m, ffn, convrot);
+      bat.submit();
+    }
+    std::vector<std::int8_t> q_ref(std::size_t(m) * ffn), q_fus(std::size_t(m) * ffn);
+    std::vector<float> s_ref(static_cast<std::size_t>(m)), s_fus(static_cast<std::size_t>(m));
+    dq_ref.download(ctx, q_ref.data(), q_ref.size());
+    ds_ref.download(ctx, s_ref.data(), s_ref.size() * sizeof(float));
+    dq_fus.download(ctx, q_fus.data(), q_fus.size());
+    ds_fus.download(ctx, s_fus.data(), s_fus.size() * sizeof(float));
+    double max_abs = 0.0, num = 0.0, den = 0.0;
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < ffn; ++c) {
+        const std::size_t idx = std::size_t(r) * ffn + c;
+        const double vr = double(q_ref[idx]) * double(s_ref[r]);
+        const double vf = double(q_fus[idx]) * double(s_fus[r]);
+        const double d = std::abs(vf - vr);
+        max_abs = std::max(max_abs, d);
+        num += d * d;
+        den += vr * vr;
+      }
+    }
+    const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+    const char* lbl = convrot ? "swiglu_quant_i8 convrot 67x512" : "swiglu_quant_i8 plain 67x512";
+    check_cond(max_abs < 0.05 && rel_l2 < 0.008, lbl);
+    std::printf("  PASS %-32s max_abs=%.5f rel_l2=%.5f\n", lbl, max_abs, rel_l2);
+  }
+  // Test INT8 cooperative-matrix attention (D=128, non-causal + causal + active_q_rows tail skip).
+  if (k.has_coop_mat_int8()) {
+    for (bool causal : {false, true}) {
+      const int ql = 129, kvl = 129, qh = 4, kvh = 2, hd = 128;
+      const auto q = rand_bf16(rng, std::size_t(ql) * qh * hd, -1.0f, 1.0f);
+      const auto kk = rand_bf16(rng, std::size_t(kvl) * kvh * hd, -1.0f, 1.0f);
+      const auto vv = rand_bf16(rng, std::size_t(kvl) * kvh * hd, -1.0f, 1.0f);
+      Buffer dq(ctx, q.size() * 2u, MemoryUsage::device_local);
+      Buffer dk(ctx, kk.size() * 2u, MemoryUsage::device_local);
+      Buffer dv(ctx, vv.size() * 2u, MemoryUsage::device_local);
+      Buffer do_fp16(ctx, q.size() * 2u, MemoryUsage::device_local);
+      Buffer do_i8(ctx, q.size() * 2u, MemoryUsage::device_local);
+      dq.upload(ctx, q.data(), dq.size_bytes());
+      dk.upload(ctx, kk.data(), dk.size_bytes());
+      dv.upload(ctx, vv.data(), dv.size_bytes());
+      tela::vk_ops::AttnParams ap_ref{ql, kvl, qh, kvh, hd, 0.0f, causal, 1, 0, false};
+      tela::vk_ops::AttnParams ap_i8{ql, kvl, qh, kvh, hd, 0.0f, causal, 1, 0, true};
+      {
+        tela::vk::Batch bat(ctx);
+        k.record_attn_bf16(bat, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                           tela::vk_ops::whole(do_fp16), ap_ref);
+        k.record_attn_bf16(bat, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                           tela::vk_ops::whole(do_i8), ap_i8);
+        bat.submit();
+      }
+      std::vector<std::uint16_t> r_bf(q.size()), g_bf(q.size());
+      do_fp16.download(ctx, r_bf.data(), r_bf.size() * 2u);
+      do_i8.download(ctx, g_bf.data(), g_bf.size() * 2u);
+      std::vector<double> r_d(r_bf.size());
+      for (std::size_t i = 0; i < r_bf.size(); ++i) r_d[i] = double(unpack_bf16(r_bf[i]));
+      check_close_bf16(causal ? "attn_i8 coop causal 129 d=128" : "attn_i8 coop dense 129 d=128", g_bf, r_d, 0.04,
+                       0.02);
+    }
+    // Tail Q-row skip test: active_q_rows=65 leaves rows 65..128 untouched and matches full attention on rows 0..64.
+    {
+      const int ql = 128, active = 65, kvl = 128, qh = 2, kvh = 2, hd = 128;
+      const auto q = rand_bf16(rng, std::size_t(ql) * qh * hd, -1.0f, 1.0f);
+      const auto kk = rand_bf16(rng, std::size_t(kvl) * kvh * hd, -1.0f, 1.0f);
+      const auto vv = rand_bf16(rng, std::size_t(kvl) * kvh * hd, -1.0f, 1.0f);
+      Buffer dq(ctx, q.size() * 2u, MemoryUsage::device_local);
+      Buffer dk(ctx, kk.size() * 2u, MemoryUsage::device_local);
+      Buffer dv(ctx, vv.size() * 2u, MemoryUsage::device_local);
+      Buffer do_full(ctx, q.size() * 2u, MemoryUsage::device_local);
+      Buffer do_skip(ctx, q.size() * 2u, MemoryUsage::device_local);
+      dq.upload(ctx, q.data(), dq.size_bytes());
+      dk.upload(ctx, kk.data(), dk.size_bytes());
+      dv.upload(ctx, vv.data(), dv.size_bytes());
+      const std::vector<std::uint16_t> sentinel(q.size(), pack_bf16(42.0f));
+      do_skip.upload(ctx, sentinel.data(), do_skip.size_bytes());
+      {
+        tela::vk::Batch bat(ctx);
+        k.record_attn_bf16(bat, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                           tela::vk_ops::whole(do_full), {ql, kvl, qh, kvh, hd, 0.0f, false, 1, 0, true});
+        k.record_attn_bf16(bat, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                           tela::vk_ops::whole(do_skip), {ql, kvl, qh, kvh, hd, 0.0f, false, 1, active, true});
+        bat.submit();
+      }
+      std::vector<std::uint16_t> f_bf(q.size()), s_bf(q.size());
+      do_full.download(ctx, f_bf.data(), f_bf.size() * 2u);
+      do_skip.download(ctx, s_bf.data(), s_bf.size() * 2u);
+      const std::size_t active_elems = std::size_t(active) * qh * hd;
+      for (std::size_t i = 0; i < active_elems; ++i) check_cond(f_bf[i] == s_bf[i], "active_q_rows prefix mismatch");
+      for (std::size_t i = active_elems; i < q.size(); ++i)
+        check_cond(s_bf[i] == sentinel[i], "active_q_rows tail modified");
+      std::printf("  PASS %-32s bit-exact prefix + untouched tail\n", "attn_i8 active_q_rows tail skip");
+    }
+    // Spark INT8 parity test vs Spark FP16 on 256 tokens (4 tiles, topk=50% = 2 tiles).
+    {
+      const int ql = 256, kvl = 256, qh = 4, kvh = 2, hd = 128;
+      const auto q = rand_bf16(rng, std::size_t(ql) * qh * hd, -1.0f, 1.0f);
+      const auto kk = rand_bf16(rng, std::size_t(kvl) * kvh * hd, -1.0f, 1.0f);
+      const auto vv = rand_bf16(rng, std::size_t(kvl) * kvh * hd, -1.0f, 1.0f);
+      Buffer dq(ctx, q.size() * 2u, MemoryUsage::device_local);
+      Buffer dk(ctx, kk.size() * 2u, MemoryUsage::device_local);
+      Buffer dv(ctx, vv.size() * 2u, MemoryUsage::device_local);
+      Buffer do_fp16(ctx, q.size() * 2u, MemoryUsage::device_local);
+      Buffer do_i8(ctx, q.size() * 2u, MemoryUsage::device_local);
+      dq.upload(ctx, q.data(), dq.size_bytes());
+      dk.upload(ctx, kk.data(), dk.size_bytes());
+      dv.upload(ctx, vv.data(), dv.size_bytes());
+      tela::vk_ops::SparkParams sp{};
+      sp.enabled = true;
+      sp.min_rows = 128;
+      sp.topk = 0.5f;
+      {
+        tela::vk::Batch bat(ctx);
+        k.record_attn_spark_bf16(bat, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                                 tela::vk_ops::whole(do_fp16), {ql, kvl, qh, kvh, hd, 0.0f, false, 1, 0, false}, sp);
+        k.record_attn_spark_bf16(bat, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                                 tela::vk_ops::whole(do_i8), {ql, kvl, qh, kvh, hd, 0.0f, false, 1, 0, true}, sp);
+        bat.submit();
+      }
+      std::vector<std::uint16_t> r_bf(q.size()), g_bf(q.size());
+      do_fp16.download(ctx, r_bf.data(), r_bf.size() * 2u);
+      do_i8.download(ctx, g_bf.data(), g_bf.size() * 2u);
+      std::vector<double> r_d(r_bf.size());
+      for (std::size_t i = 0; i < r_bf.size(); ++i) r_d[i] = double(unpack_bf16(r_bf[i]));
+      check_close_bf16("attn_spark_i8 256 d=128 topk=50%", g_bf, r_d, 0.04, 0.02);
+    }
+  }
+}
+
+void run_benchmarks(Context& ctx, Kernels& k, std::mt19937& rng) {
+  auto bench = [&](const char* name, int iters, auto&& record_fn) {
+    for (int w = 0; w < 3; ++w) {
+      tela::vk::Batch warm(ctx);
+      record_fn(warm);
+      warm.submit();
+    }
+    tela::vk::Timer timer(ctx);
+    tela::vk::Batch bat(ctx);
+    timer.begin(bat.cmd());
+    for (int i = 0; i < iters; ++i) {
+      record_fn(bat);
+      if (i + 1 < iters) bat.barrier();
+    }
+    timer.end(bat.cmd());
+    bat.submit();
+    const double ms = timer.elapsed_ms() / double(iters);
+    std::printf("  BENCH %-36s %.3f ms\n", name, ms);
+  };
+
+  std::printf("=== Vulkan GPU Kernel Benchmarks (%s) ===\n", ctx.info().name.c_str());
+
+  // 1. W4A4 (hadamard + gemm_w4a4, M=2048, N=3072, K=3072, gs=128, rank=32)
+  {
+    const int m = 2048, n = 3072, kk = 3072, gs = 128, rank = 32;
+    Buffer dx(ctx, std::size_t(m) * kk * 2u, MemoryUsage::device_local);
+    Buffer dsm(ctx, std::size_t(kk) * 2u, MemoryUsage::device_local);
+    Buffer dxrot(ctx, std::size_t(m) * kk * 2u, MemoryUsage::device_local);
+    Buffer dqw(ctx, std::size_t(n) * (kk / 2), MemoryUsage::device_local);
+    Buffer dws(ctx, std::size_t(n) * (kk / gs) * 2u, MemoryUsage::device_local);
+    Buffer dlt(ctx, std::size_t(m) * rank * 2u, MemoryUsage::device_local);
+    Buffer dlu(ctx, std::size_t(n) * rank * 2u, MemoryUsage::device_local);
+    Buffer dy(ctx, std::size_t(m) * n * 2u, MemoryUsage::device_local);
+    dx.upload(ctx, rand_bf16(rng, std::size_t(m) * kk, -1.f, 1.f).data(), dx.size_bytes());
+    dsm.upload(ctx, rand_bf16(rng, std::size_t(kk), 0.5f, 1.5f).data(), dsm.size_bytes());
+    dqw.fill_zero(ctx);
+    dws.upload(ctx, rand_bf16(rng, std::size_t(n) * (kk / gs), 0.01f, 0.05f).data(), dws.size_bytes());
+    dlt.upload(ctx, rand_bf16(rng, std::size_t(m) * rank, -0.2f, 0.2f).data(), dlt.size_bytes());
+    dlu.upload(ctx, rand_bf16(rng, std::size_t(n) * rank, -0.2f, 0.2f).data(), dlu.size_bytes());
+    const auto sm_b = tela::vk_ops::whole(dsm);
+    const auto lt_b = tela::vk_ops::whole(dlt);
+    const auto lu_b = tela::vk_ops::whole(dlu);
+    bench("w4a4_fp16 (had+gemm 2048x3072x3072)", 5, [&](tela::vk::Batch& b) {
+      k.record_hadamard_smooth_bf16(b, tela::vk_ops::whole(dx), &sm_b, tela::vk_ops::whole(dxrot), m, kk, gs, true);
+      b.barrier();
+      k.record_gemm_w4a4_bf16(b, tela::vk_ops::whole(dxrot), tela::vk_ops::whole(dqw), tela::vk_ops::whole(dws), &lt_b,
+                              &lu_b, nullptr, tela::vk_ops::whole(dy), m, n, kk, gs, rank, true);
+    });
+    if (k.can_gemm_w4a4_i8(m, n, kk, gs)) {
+      Buffer dxi8(ctx, std::size_t(m) * kk, MemoryUsage::device_local);
+      Buffer dxsc(ctx, std::size_t(m) * sizeof(float), MemoryUsage::device_local);
+      Buffer dwc(ctx, std::size_t(n) * sizeof(float), MemoryUsage::device_local);
+      dwc.upload(ctx, std::vector<float>(std::size_t(n), 0.05f / 15.0f).data(), dwc.size_bytes());
+      bench("w4a4_i8   (had+gemm 2048x3072x3072)", 5, [&](tela::vk::Batch& b) {
+        k.record_hadamard_quant_i8(b, tela::vk_ops::whole(dx), &sm_b, tela::vk_ops::whole(dxi8),
+                                   tela::vk_ops::whole(dxsc), m, kk, gs);
+        b.barrier();
+        k.record_gemm_w4a4_i8(b, tela::vk_ops::whole(dxi8), tela::vk_ops::whole(dxsc), tela::vk_ops::whole(dqw),
+                              tela::vk_ops::whole(dws), tela::vk_ops::whole(dwc), &lt_b, &lu_b, nullptr,
+                              tela::vk_ops::whole(dy), m, n, kk, gs, rank);
+      });
+    }
+  }
+
+  // 2. W4A8 + ConvRot (M=2048, N=3072, K=3072, gs=128)
+  {
+    const int m = 2048, n = 3072, kk = 3072, gs = 128;
+    Buffer da(ctx, std::size_t(m) * kk * 2u, MemoryUsage::device_local);
+    Buffer dw(ctx, std::size_t(n) * (kk / 2), MemoryUsage::device_local);
+    Buffer dsr(ctx, std::size_t(n) * (kk / gs), MemoryUsage::device_local);
+    Buffer dsc(ctx, std::size_t(n) * sizeof(float), MemoryUsage::device_local);
+    Buffer dcb(ctx, 16u * sizeof(float), MemoryUsage::device_local);
+    Buffer dc(ctx, std::size_t(m) * n * 2u, MemoryUsage::device_local);
+    da.upload(ctx, rand_bf16(rng, std::size_t(m) * kk, -1.f, 1.f).data(), da.size_bytes());
+    dw.fill_zero(ctx);
+    dsr.fill_zero(ctx);
+    dsc.upload(ctx, rand_f32(rng, std::size_t(n), 0.01f, 0.05f).data(), dsc.size_bytes());
+    dcb.upload(ctx, rand_f32(rng, 16u, -1.f, 1.f).data(), dcb.size_bytes());
+    bench("w4a8_convrot 2048x3072x3072", 5, [&](tela::vk::Batch& b) {
+      k.record_gemm_w4a8(b, tela::vk_ops::whole(da), tela::vk_ops::whole(dw), tela::vk_ops::whole(dsr),
+                         tela::vk_ops::whole(dsc), tela::vk_ops::whole(dcb), nullptr, tela::vk_ops::whole(dc), m, n, kk,
+                         gs, true);
+    });
+  }
+
+  // 3. quant_act_i8 mode 0 + swiglu+quant (M=4096, K=3072 / 8192)
+  {
+    const int m = 4096, kk = 3072;
+    Buffer da(ctx, std::size_t(m) * kk * 2u, MemoryUsage::device_local);
+    Buffer dq(ctx, std::size_t(m) * kk, MemoryUsage::device_local);
+    Buffer ds(ctx, std::size_t(m) * sizeof(float), MemoryUsage::device_local);
+    da.upload(ctx, rand_bf16(rng, std::size_t(m) * kk, -1.f, 1.f).data(), da.size_bytes());
+    bench("quant_act_i8 plain 4096x3072", 10, [&](tela::vk::Batch& b) {
+      k.record_quant_act_i8(b, tela::vk_ops::whole(da), tela::vk_ops::whole(dq), tela::vk_ops::whole(ds), m, kk, false);
+    });
+    bench("quant_act_i8 convrot 4096x3072", 10, [&](tela::vk::Batch& b) {
+      k.record_quant_act_i8(b, tela::vk_ops::whole(da), tela::vk_ops::whole(dq), tela::vk_ops::whole(ds), m, kk, true);
+    });
+  }
+
+  // 4. swiglu + quant_act_i8 (M=2048, K=8192)
+  {
+    const int m = 2048, ffn = 8192;
+    Buffer dgu(ctx, std::size_t(m) * ffn * 2u * 2u, MemoryUsage::device_local);
+    Buffer dmid(ctx, std::size_t(m) * ffn * 2u, MemoryUsage::device_local);
+    Buffer dq(ctx, std::size_t(m) * ffn, MemoryUsage::device_local);
+    Buffer ds(ctx, std::size_t(m) * sizeof(float), MemoryUsage::device_local);
+    dgu.upload(ctx, rand_bf16(rng, std::size_t(m) * ffn * 2u, -1.f, 1.f).data(), dgu.size_bytes());
+    bench("swiglu + quant_i8 2048x8192", 10, [&](tela::vk::Batch& b) {
+      k.record_swiglu_bf16(b, tela::vk_ops::whole(dgu), tela::vk_ops::whole(dmid), m, ffn);
+      b.barrier();
+      k.record_quant_act_i8(b, tela::vk_ops::whole(dmid), tela::vk_ops::whole(dq), tela::vk_ops::whole(ds), m, ffn,
+                            false);
+    });
+    bench("swiglu_quant_i8 fused 2048x8192", 10, [&](tela::vk::Batch& b) {
+      k.record_swiglu_quant_i8(b, tela::vk_ops::whole(dgu), tela::vk_ops::whole(dq), tela::vk_ops::whole(ds), m, ffn,
+                               false);
+    });
+    bench("swiglu + quant_i8_convrot 2048x8192", 10, [&](tela::vk::Batch& b) {
+      k.record_swiglu_bf16(b, tela::vk_ops::whole(dgu), tela::vk_ops::whole(dmid), m, ffn);
+      b.barrier();
+      k.record_quant_act_i8(b, tela::vk_ops::whole(dmid), tela::vk_ops::whole(dq), tela::vk_ops::whole(ds), m, ffn,
+                            true);
+    });
+    bench("swiglu_quant_i8_rot fused 2048x8192", 10, [&](tela::vk::Batch& b) {
+      k.record_swiglu_quant_i8(b, tela::vk_ops::whole(dgu), tela::vk_ops::whole(dq), tela::vk_ops::whole(ds), m, ffn,
+                               true);
+    });
+  }
+
+  // 5. Dense & Spark Attention (Q=2048, KV=2048, H=24, D=128)
+  {
+    const int ql = 2048, kvl = 2048, h = 24, d = 128;
+    const std::size_t bytes = std::size_t(ql) * h * d * 2u;
+    Buffer dq(ctx, bytes, MemoryUsage::device_local);
+    Buffer dk(ctx, bytes, MemoryUsage::device_local);
+    Buffer dv(ctx, bytes, MemoryUsage::device_local);
+    Buffer dout(ctx, bytes, MemoryUsage::device_local);
+    dq.upload(ctx, rand_bf16(rng, std::size_t(ql) * h * d, -1.f, 1.f).data(), bytes);
+    dk.upload(ctx, rand_bf16(rng, std::size_t(kvl) * h * d, -1.f, 1.f).data(), bytes);
+    dv.upload(ctx, rand_bf16(rng, std::size_t(kvl) * h * d, -1.f, 1.f).data(), bytes);
+    const tela::vk_ops::AttnParams ap{ql, kvl, h, h, d, 0.0f, false, 1, 0, false};
+    bench("attn_dense_fp16 2048x2048 h=24 d=128", 5, [&](tela::vk::Batch& b) {
+      k.record_attn_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                         tela::vk_ops::whole(dout), ap);
+    });
+    if (k.has_coop_mat_int8()) {
+      const tela::vk_ops::AttnParams ap_i8{ql, kvl, h, h, d, 0.0f, false, 1, 0, true};
+      bench("attn_dense_i8   2048x2048 h=24 d=128", 5, [&](tela::vk::Batch& b) {
+        k.record_attn_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                           tela::vk_ops::whole(dout), ap_i8);
+      });
+      const tela::vk_ops::AttnParams ap_tail{ql, kvl, h, h, d, 0.0f, false, 1, ql / 2, true};
+      bench("attn_dense_i8   50% active_q_rows", 5, [&](tela::vk::Batch& b) {
+        k.record_attn_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                           tela::vk_ops::whole(dout), ap_tail);
+      });
+    }
+    tela::vk_ops::SparkParams sp{};
+    sp.enabled = true;
+    sp.min_rows = 1024;
+    sp.topk = 0.2f;
+    bench("attn_spark_fp16 2048x2048 h=24 20%", 5, [&](tela::vk::Batch& b) {
+      k.record_attn_spark_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                               tela::vk_ops::whole(dout), ap, sp);
+    });
+    if (k.has_coop_mat_int8()) {
+      const tela::vk_ops::AttnParams ap_i8{ql, kvl, h, h, d, 0.0f, false, 1, 0, true};
+      bench("attn_spark_i8   2048x2048 h=24 20%", 5, [&](tela::vk::Batch& b) {
+        k.record_attn_spark_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                                 tela::vk_ops::whole(dout), ap_i8, sp);
+      });
+    }
+  }
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
   if (!tela::os::has_vulkan_driver()) {
     std::fprintf(stderr, "vk_ops: Vulkan loader not available (skip)\n");
     return 77;
@@ -2196,6 +2595,13 @@ int main() {
   Context ctx(0, true);
   Kernels kernels(ctx);
   std::mt19937 rng(0x7E1A2026u);
+
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--bench") {
+      run_benchmarks(ctx, kernels, rng);
+      return 0;
+    }
+  }
 
   std::printf("vk_ops on %s (%s) coop_mat_fp16=%s coop_mat_int8=%s\n", ctx.info().name.c_str(),
               ctx.info().driver_name.c_str(), kernels.has_coop_mat_fp16() ? "on" : "off",

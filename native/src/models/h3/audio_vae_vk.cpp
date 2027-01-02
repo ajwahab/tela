@@ -87,7 +87,9 @@ bool Config::matches(const Safetensors& st) noexcept {
 
 Decoder Decoder::load(vk::Context& ctx, const std::filesystem::path& path) {
   Safetensors st(path);
-  return load(ctx, st);
+  auto m = load(ctx, st);
+  st.drop_pages();
+  return m;
 }
 
 Decoder Decoder::load(vk::Context& ctx, const Safetensors& st) {
@@ -401,7 +403,9 @@ bool EncoderConfig::matches(const Safetensors& st) noexcept {
 
 Encoder Encoder::load(vk::Context& ctx, const std::filesystem::path& path) {
   Safetensors st(path);
-  return load(ctx, st);
+  auto m = load(ctx, st);
+  st.drop_pages();
+  return m;
 }
 
 Encoder Encoder::load(vk::Context& ctx, const Safetensors& st) {

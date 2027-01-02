@@ -123,6 +123,7 @@ Decoder Decoder::load(vk::Context& ctx, const std::filesystem::path& checkpoint)
                                   c, 3, 3);
   }
   d.head_ = load_conv(ctx, st, "decoder.22.weight", "decoder.22.bias", k_head_raw_c, k_stage_out_c[k_stages - 1], 3, 3);
+  st.drop_pages();
   return d;
 }
 

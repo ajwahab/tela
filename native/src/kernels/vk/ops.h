@@ -39,6 +39,8 @@ struct AttnParams {
   float scale = 0.0f;
   bool causal = false;
   int batch_count = 1;
+  int active_q_rows = 0;
+  bool allow_int8 = false;
 };
 
 struct QkvSplitParams {
@@ -231,6 +233,7 @@ class Kernels {
 
   bool has_coop_mat_fp16() const noexcept { return has_coop_mat_fp16_; }
   bool has_coop_mat_int8() const noexcept { return has_coop_mat_int8_; }
+  bool use_attn_int8() const noexcept { return use_attn_int8_; }
 
   void record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b,
                         const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
@@ -296,6 +299,10 @@ class Kernels {
                                    const vk::BufferBinding* smooth_bf16, vk::BufferBinding out_buf,
                                    int rows, int cols, int group_size, bool out_bf16 = false);
 
+  void record_hadamard_quant_i8(vk::Batch& batch, vk::BufferBinding x_bf16, const vk::BufferBinding* smooth_bf16,
+                                vk::BufferBinding out_i8, vk::BufferBinding out_scales_f32, int rows, int cols,
+                                int group_size);
+
   void record_convrot256_bf16(vk::Batch& batch, vk::BufferBinding x_bf16, vk::BufferBinding y_bf16, int rows,
                               int cols);
 
@@ -305,6 +312,14 @@ class Kernels {
                              vk::BufferBinding out_bf16, int m, int n, int k, int group_size, int rank,
                              bool x_is_bf16 = false);
 
+  void record_gemm_w4a4_i8(vk::Batch& batch, vk::BufferBinding x_i8, vk::BufferBinding act_scales_f32,
+                           vk::BufferBinding q_w_u8, vk::BufferBinding w_scale_f16, vk::BufferBinding w_chan_f32,
+                           const vk::BufferBinding* lora_t_bf16, const vk::BufferBinding* lora_up_bf16,
+                           const vk::BufferBinding* bias_bf16, vk::BufferBinding out_bf16, int m, int n, int k,
+                           int group_size, int rank);
+
+  bool can_gemm_w4a4_i8(int m, int n, int k, int group_size) const noexcept;
+
   void record_rmsnorm_heads_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding weight, int rows,
                                  int head_dim, float eps = 1e-6f);
 
@@ -312,6 +327,14 @@ class Kernels {
                          int tokens, int hidden, int vocab);
 
   void record_swiglu_bf16(vk::Batch& batch, vk::BufferBinding gate_up, vk::BufferBinding out, int rows, int cols);
+
+  void record_swiglu_quant_i8(vk::Batch& batch, vk::BufferBinding gate_up, vk::BufferBinding out_i8,
+                              vk::BufferBinding out_scale, int rows, int cols, bool fuse_convrot256 = false);
+
+  void record_swiglu_quant_i8_cached(vk::Batch& batch, vk::BufferBinding gate_up, vk::BufferBinding mid_key, int rows,
+                                     int cols, bool fuse_convrot256 = false);
+
+  bool can_fuse_swiglu_i8(int m, int n, int k, bool fuse_convrot256 = false) const noexcept;
 
   void record_gelu_tanh_bf16(vk::Batch& batch, vk::BufferBinding x, std::size_t count);
 
@@ -480,6 +503,7 @@ class Kernels {
   vk::ComputePipeline rmsnorm_heads_bf16_;
   vk::ComputePipeline embed_bf16_;
   vk::ComputePipeline swiglu_bf16_;
+  vk::ComputePipeline swiglu_quant_i8_;
   vk::ComputePipeline silu_bf16_;
   vk::ComputePipeline gelu_tanh_bf16_;
   vk::ComputePipeline add_bf16_;
@@ -489,19 +513,25 @@ class Kernels {
   vk::ComputePipeline rope_bf16_;
   vk::ComputePipeline rope_3d_bf16_;
   vk::ComputePipeline hadamard_smooth_bf16_;
+  vk::ComputePipeline hadamard_quant_i8_;
   vk::ComputePipeline convrot256_bf16_;
   vk::ComputePipeline gemm_w4a4_bf16_;
   vk::ComputePipeline gemm_w4a4_coop_;
+  vk::ComputePipeline gemm_w4a4_i8_coop_;
   vk::ComputePipeline attn_bf16_;
   vk::ComputePipeline attn_bf16_coop_;
   vk::ComputePipeline attn_bf16_coop_reg_;
   vk::ComputePipeline attn_bf16_coop_d128_;
   vk::ComputePipeline attn_bf16_coop_d128_reg_;
+  vk::ComputePipeline attn_i8_coop_d128_;
+  vk::ComputePipeline attn_i8_coop_d128_reg_;
   vk::ComputePipeline attn_bf16_coop_d256_;
   vk::ComputePipeline spark_k_means_;
   vk::ComputePipeline attn_spark_bf16_;
   vk::ComputePipeline attn_spark_coop_d128_;
   vk::ComputePipeline attn_spark_coop_d128_reg_;
+  vk::ComputePipeline attn_spark_i8_coop_d128_;
+  vk::ComputePipeline attn_spark_i8_coop_d128_reg_;
   vk::ComputePipeline mid_attn_f32_;
   vk::ComputePipeline sampler_f32_;
   vk::ComputePipeline conv2d_bf16_;
@@ -527,6 +557,7 @@ class Kernels {
   bool has_coop_mat_fp16_ = false;
   bool has_coop_mat_int8_ = false;
   bool use_attn_reg_accum_ = false;
+  bool use_attn_int8_ = false;
 };
 
 }

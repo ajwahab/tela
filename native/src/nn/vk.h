@@ -40,6 +40,7 @@ struct LinearW4A4 {
   int rank = 0;
   vk::Buffer q_weight{};
   vk::Buffer w_scale{};
+  vk::Buffer w_chan{};
   vk::Buffer smooth_scale{};
   vk::Buffer lora_down{};
   vk::Buffer lora_up{};

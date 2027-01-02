@@ -258,8 +258,18 @@ void run_streamed_layer_common(vk::Context& ctx, vk_ops::Kernels& ops, const Con
     batch.barrier();
     rec_proj(batch, arena, blk.gate_up_proj, norm_out, gate_up, rot_buf, cfg.hidden, 2);
     batch.barrier();
-    ops.record_swiglu_bf16(batch, gate_up, mid, seq_len, cfg.intermediate);
-    batch.barrier();
+    bool fused_down = false;
+    if constexpr (std::is_same_v<BlockT, StreamedFusedBlock>) {
+      if (blk.down_proj.lora_branches.empty() && blk.down_proj.format == vk_nn::WeightFormat::int8 &&
+          ops.can_fuse_swiglu_i8(seq_len, cfg.hidden, cfg.intermediate, blk.down_convrot)) {
+        ops.record_swiglu_quant_i8_cached(batch, gate_up, mid, seq_len, cfg.intermediate, blk.down_convrot);
+        fused_down = true;
+      }
+    }
+    if (!fused_down) {
+      ops.record_swiglu_bf16(batch, gate_up, mid, seq_len, cfg.intermediate);
+      batch.barrier();
+    }
     rec_proj(batch, arena, blk.down_proj, mid, o_out, rot_buf, cfg.intermediate, 3);
     batch.barrier();
     ops.record_add_bf16(batch, vk_ops::whole(hidden_buf), o_out,
@@ -885,6 +895,7 @@ Encoder Encoder::load(vk::Context& ctx, const std::filesystem::path& path, vk_nn
     const std::string prefix = enc.cfg_.lm_root + "layers." + std::to_string(i) + ".";
     enc.blocks_.push_back(vk_nn::TransformerBlock::load(ctx, st, prefix, bcfg));
   }
+  st.drop_pages();
   return enc;
 }
 
@@ -947,7 +958,9 @@ std::vector<BF16> Encoder::encode(vk::Context& ctx, vk_ops::Kernels& ops, std::s
         const auto blk = load_fused_block(ctx, *file_, prefix, cfg_);
         run_streamed_fused_layer(ctx, ops, cfg_, blk, stream_arena, hidden_buf, seq_len, base_pos, kv_cache, i);
       }
+      if ((i & 3) == 3 || i + 1 == cfg_.layers) file_->advise_dontneed();
     }
+    file_->drop_pages();
     if (cfg_.has_final_norm && final_norm_.valid()) {
       vk::Buffer norm_tmp(ctx, h_bytes, vk::MemoryUsage::device_local);
       vk::Batch batch(ctx);
@@ -1082,6 +1095,7 @@ MultimodalOutput Encoder::encode_multimodal(vk::Context& ctx, vk_ops::Kernels& o
   const vk::BufferBinding mrope_b = vk_ops::whole(d_mrope);
 
   const std::vector<VisionOutputs> vis_outs = run_vision_tower(ctx, ops, *file_, cfg_, spans);
+  file_->advise_dontneed();
 
   const std::size_t h_bytes = std::size_t(seq_len) * std::size_t(cfg_.hidden) * sizeof(BF16);
   vk::Buffer hidden_buf(ctx, h_bytes, vk::MemoryUsage::device_local);
@@ -1159,7 +1173,9 @@ MultimodalOutput Encoder::encode_multimodal(vk::Context& ctx, vk_ops::Kernels& o
         run_streamed_fused_layer(ctx, ops, cfg_, blk, stream_arena, hidden_buf, seq_len, 0, nullptr, i, &mrope_b);
       }
       inject_deepstack(i);
+      if ((i & 3) == 3 || i + 1 == cfg_.layers) file_->advise_dontneed();
     }
+    file_->drop_pages();
     if (cfg_.has_final_norm && final_norm_.valid()) {
       vk::Buffer norm_tmp(ctx, h_bytes, vk::MemoryUsage::device_local);
       vk::Batch batch(ctx);

@@ -556,7 +556,9 @@ Config Config::probe(const Safetensors& st) {
 
 Dit Dit::load(vk::Context& ctx, const std::filesystem::path& path, int max_blocks, const vk_lora::Stack* lora) {
   Safetensors st(path);
-  return load(ctx, st, max_blocks, lora);
+  auto m = load(ctx, st, max_blocks, lora);
+  st.drop_pages();
+  return m;
 }
 
 Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks, const vk_lora::Stack* lora) {
@@ -1289,7 +1291,8 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     qsp.apply_rope = (rot_pairs > 0);
     ops.record_qkv_split_bf16(*b, qkv, rot_pairs > 0 ? &rope_b : nullptr, qb, kb, vb, qsp, &qnw, &knw);
     b->barrier();
-    const vk_ops::AttnParams ap{l_total, l_total, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+    vk_ops::AttnParams ap{l_total, l_total, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+    ap.allow_int8 = ops.use_attn_int8();
     if (opts.spark && opts.spark->enabled) ops.record_attn_spark_bf16(*b, qb, kb, vb, ao, ap, *opts.spark);
     else ops.record_attn_bf16(*b, qb, kb, vb, ao, ap);
     b->barrier();
@@ -1307,10 +1310,21 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     if (blk.is_w4a4) blk.fc1_w4.record(*b, ops, arena, u, gu, l_total);
     else record_linear_opt_convrot(*b, ops, arena, blk.fc1_lin, blk.fc1_convrot, u, gu, l_total);
     b->barrier();
-    ops.record_swiglu_bf16(*b, gu, mid, l_total, ffn);
-    b->barrier();
-    if (blk.is_w4a4) blk.fc2_w4.record(*b, ops, arena, mid, po, l_total);
-    else record_linear_opt_convrot(*b, ops, arena, blk.fc2_lin, blk.fc2_convrot, mid, po, l_total);
+    const bool fuse_fc2_i8 =
+        !blk.is_w4a4 && blk.fc2_lin.lora_branches.empty() &&
+        ((blk.fc2_lin.format == vk_nn::WeightFormat::int8) ||
+         (blk.fc2_lin.format == vk_nn::WeightFormat::w4a8 && blk.fc2_lin.group_size >= 16 &&
+          (blk.fc2_lin.group_size & (blk.fc2_lin.group_size - 1)) == 0)) &&
+        ops.can_fuse_swiglu_i8(l_total, d, ffn, blk.fc2_convrot);
+    if (fuse_fc2_i8) {
+      ops.record_swiglu_quant_i8_cached(*b, gu, mid, l_total, ffn, blk.fc2_convrot);
+      record_linear_opt_convrot(*b, ops, arena, blk.fc2_lin, blk.fc2_convrot, mid, po, l_total);
+    } else {
+      ops.record_swiglu_bf16(*b, gu, mid, l_total, ffn);
+      b->barrier();
+      if (blk.is_w4a4) blk.fc2_w4.record(*b, ops, arena, mid, po, l_total);
+      else record_linear_opt_convrot(*b, ops, arena, blk.fc2_lin, blk.fc2_convrot, mid, po, l_total);
+    }
     b->barrier();
     record_mod_gate_add(*b, 5);
     if (l_total > 1024) b->submit();
