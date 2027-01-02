@@ -184,7 +184,7 @@ int run_doctor(const std::vector<std::string>& args) {
         {"upstream_families_supported", true},
         {"families", nlohmann::json::array({"diffusion_vk", "h3", "ideogram4", "seedvr2", "relayvsr", "qwen3vl_vk"})},
         {"samplers", nlohmann::json::array({"lcm", "euler", "piflow", "res_multistep", "res_2s", "er_sde",
-                                            "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"})},
+                                            "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde", "unipc"})},
         {"vulkan_loader", tela::os::has_vulkan_driver()},
         {"media", {{"ffmpeg", ffmpeg.has_value()}, {"ffprobe", ffprobe.has_value()}}},
         {"presets", presets},
@@ -243,7 +243,7 @@ int run_doctor(const std::vector<std::string>& args) {
   out += std::format("        models      dit={} text={} vae={} lora={} refmod={} upscaler={} presets={}\n",
                      dits.size(), tes.size(), vaes.size(), loras.size(), refmods.size(), upscalers.size(),
                      presets.size());
-  out += "        samplers    lcm euler piflow res_multistep res_2s er_sde euler_ancestral dpmpp_2m dpmpp_2m_sde dpmpp_3m_sde\n";
+  out += "        samplers    lcm euler piflow res_multistep res_2s er_sde euler_ancestral dpmpp_2m dpmpp_2m_sde dpmpp_3m_sde unipc\n";
   out += "        models_vk   diffusion_vk h3_vk(w4a4/int8+convrot/int4/nvfp4/bf16+enc/dec) ideogram4_vk(+snapback) seedvr2_vk relayvsr_vk qwen3vl_vk\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
   return has_device ? 0 : 1;
