@@ -1,0 +1,135 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fused smooth-scale + Walsh-Hadamard transform (group_size 64/128/256) + per-row dynamic INT8 quantization.
+// 1 workgroup per row (256 threads): caches rotated values in registers for cols <= 4096 (single HBM read).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufX { uint x_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufSmooth { uint sm_words[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufOut { uint q_words[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufScale { float scales[]; };
+
+layout(push_constant) uniform Push {
+  uint rows;
+  uint cols;
+  uint group_size; // 64, 128, or 256
+  uint has_smooth;
+} pc;
+
+float read_bf16_x(uint idx) {
+  uint w = x_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+float read_bf16_sm(uint idx) {
+  uint w = sm_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+shared float s_buf[256];
+shared float s_sg[32];
+
+float hadamard_block(uint row, uint col_base, uint gs, uint sg_sz, uint sg_limit, uint lid, uint tid, bool valid,
+                     float inv_sqrt_gs) {
+  float v = 0.0;
+  if (valid) {
+    uint col = col_base + tid;
+    v = read_bf16_x(row * pc.cols + col);
+    if (pc.has_smooth != 0u) {
+      float s = read_bf16_sm(col);
+      v = (s != 0.0) ? (v / s) : v;
+    }
+  }
+  for (uint step = 1u; step < sg_limit; step <<= 1u) {
+    float partner = subgroupShuffleXor(v, step);
+    v = ((lid & step) == 0u) ? (v + partner) : (partner - v);
+  }
+  if (gs > sg_sz) {
+    s_buf[tid] = v;
+    barrier();
+    for (uint step = sg_sz; step < gs; step <<= 1u) {
+      float partner = s_buf[tid ^ step];
+      barrier();
+      v = ((lid & step) == 0u) ? (v + partner) : (partner - v);
+      s_buf[tid] = v;
+      barrier();
+    }
+  }
+  return v * inv_sqrt_gs;
+}
+
+void write_quant_chunk(uint out_row_u32, uint col_base, uint tid, float val, float inv_s, bool valid) {
+  uint q0 = uint(clamp(int(roundEven(val * inv_s)), -127, 127)) & 0xFFu;
+  uint q1 = subgroupShuffleXor(q0, 1u);
+  uint q2 = subgroupShuffleXor(q0, 2u);
+  uint q3 = subgroupShuffleXor(q0, 3u);
+  if (valid && ((tid & 3u) == 0u)) {
+    q_words[out_row_u32 + ((col_base + tid) >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+  }
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.rows) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint gs = pc.group_size;
+  uint lid = tid & (gs - 1u);
+  uint sg_sz = gl_SubgroupSize;
+  uint sg_limit = min(gs, sg_sz);
+  float inv_sqrt_gs = inversesqrt(float(gs));
+  uint n_chunks = (pc.cols + 255u) >> 8u;
+  uint out_row_u32 = row * (pc.cols >> 2u);
+
+  float rmax = 0.0;
+  if (n_chunks <= 16u) {
+    float reg_v[16];
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+      uint col_base = ch << 8u;
+      bool valid = (col_base + tid < pc.cols);
+      float rv = hadamard_block(row, col_base, gs, sg_sz, sg_limit, lid, tid, valid, inv_sqrt_gs);
+      reg_v[ch] = rv;
+      if (valid) rmax = max(rmax, abs(rv));
+    }
+    float sg_max = subgroupMax(rmax);
+    if (subgroupElect()) s_sg[gl_SubgroupID] = sg_max;
+    barrier();
+    float tot_max = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) tot_max = max(tot_max, s_sg[s]);
+    float sc = (tot_max > 0.0) ? (tot_max * (1.0 / 127.0)) : 1.0;
+    float inv_s = (tot_max > 0.0) ? (127.0 / tot_max) : 0.0;
+    if (tid == 0u) scales[row] = sc;
+
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+      uint col_base = ch << 8u;
+      bool valid = (col_base + tid < pc.cols);
+      write_quant_chunk(out_row_u32, col_base, tid, reg_v[ch], inv_s, valid);
+    }
+  } else {
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+      uint col_base = ch << 8u;
+      bool valid = (col_base + tid < pc.cols);
+      float rv = hadamard_block(row, col_base, gs, sg_sz, sg_limit, lid, tid, valid, inv_sqrt_gs);
+      if (valid) rmax = max(rmax, abs(rv));
+    }
+    float sg_max = subgroupMax(rmax);
+    if (subgroupElect()) s_sg[gl_SubgroupID] = sg_max;
+    barrier();
+    float tot_max = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) tot_max = max(tot_max, s_sg[s]);
+    float sc = (tot_max > 0.0) ? (tot_max * (1.0 / 127.0)) : 1.0;
+    float inv_s = (tot_max > 0.0) ? (127.0 / tot_max) : 0.0;
+    if (tid == 0u) scales[row] = sc;
+
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+      uint col_base = ch << 8u;
+      bool valid = (col_base + tid < pc.cols);
+      float rv = hadamard_block(row, col_base, gs, sg_sz, sg_limit, lid, tid, valid, inv_sqrt_gs);
+      write_quant_chunk(out_row_u32, col_base, tid, rv, inv_s, valid);
+    }
+  }
+}

@@ -153,7 +153,9 @@ Config Config::probe(const Safetensors& st) {
 
 Dit Dit::load(vk::Context& ctx, const std::filesystem::path& path, const vk_lora::Stack* lora) {
   Safetensors st(path);
-  return load(ctx, st, lora);
+  auto m = load(ctx, st, lora);
+  st.drop_pages();
+  return m;
 }
 
 Dit Dit::load(vk::Context& ctx, const Safetensors& st, const vk_lora::Stack* lora) {
@@ -366,7 +368,8 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     ops.record_rope_3d_bf16(*b, q, rope_b, {rows, cfg_.heads, cfg_.head_dim, cfg_.head_dim / 2, 0, false});
     ops.record_rope_3d_bf16(*b, k, rope_b, {rows, cfg_.heads, cfg_.head_dim, cfg_.head_dim / 2, 0, false});
     b->barrier();
-    const vk_ops::AttnParams sa_ap{rows, rows, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+    vk_ops::AttnParams sa_ap{rows, rows, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+    sa_ap.allow_int8 = ops.use_attn_int8();
     if (spark && spark->enabled) ops.record_attn_spark_bf16(*b, q, k, v, ao, sa_ap, *spark);
     else ops.record_attn_bf16(*b, q, k, v, ao, sa_ap);
     b->barrier();
@@ -391,7 +394,9 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     ops.record_rmsnorm_heads_bf16(*b, q, vk_ops::whole(blk.ca_norm_q), rows, d, cfg_.norm_eps);
     ops.record_rmsnorm_heads_bf16(*b, kc, vk_ops::whole(blk.ca_norm_k), tlen, d, cfg_.norm_eps);
     b->barrier();
-    ops.record_attn_bf16(*b, q, kc, vc, ao, {rows, tlen, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false});
+    vk_ops::AttnParams ca_ap{rows, tlen, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+    ca_ap.allow_int8 = ops.use_attn_int8();
+    ops.record_attn_bf16(*b, q, kc, vc, ao, ca_ap);
     b->barrier();
     blk.ca_o.record(*b, ops, ao, po, rows, &arena);
     b->barrier();

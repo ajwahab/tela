@@ -156,6 +156,7 @@ Pipeline Pipeline::load(vk::Context& ctx, const std::filesystem::path& path, vk_
   p.vae_norm2_b_ = vk_nn::upload_bf16(ctx, st, "vae.norm2.bias");
   p.vae_conv_out_w_ = vk_nn::upload_bf16(ctx, st, "vae.conv_out.weight");
   p.vae_conv_out_b_ = vk_nn::maybe_upload_bf16(ctx, st, "vae.conv_out.bias");
+  st.drop_pages();
   return p;
 }
 

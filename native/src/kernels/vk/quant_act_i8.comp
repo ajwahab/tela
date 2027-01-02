@@ -4,6 +4,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
 // Per-row dynamic symmetric BF16 -> INT8 quantization (mode 0) and fused ConvRot256 + INT8 quantization (mode 1).
+// Keeps LDS tiny (1 KiB) for maximum workgroup occupancy on RDNA3/NVIDIA GPUs.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufIn { uint x_words[]; };
@@ -42,6 +43,28 @@ void h4(inout float a, inout float b, inout float c, inout float d) {
 shared float s_sg[32];
 shared float s_rot[256];
 
+void convrot256_in_lds(uint tid) {
+  if (tid < 64u) {
+    h4(s_rot[tid], s_rot[tid + 64u], s_rot[tid + 128u], s_rot[tid + 192u]);
+  }
+  barrier();
+  if (tid < 64u) {
+    uint b0 = (tid >> 4u) * 64u + (tid & 15u);
+    h4(s_rot[b0], s_rot[b0 + 32u], s_rot[b0 + 16u], s_rot[b0 + 48u]);
+  }
+  barrier();
+  if (tid < 64u) {
+    uint b0 = (tid >> 2u) * 16u + (tid & 3u);
+    h4(s_rot[b0], s_rot[b0 + 4u], s_rot[b0 + 8u], s_rot[b0 + 12u]);
+  }
+  barrier();
+  if (tid < 64u) {
+    uint b0 = tid * 4u;
+    h4(s_rot[b0], s_rot[b0 + 1u], s_rot[b0 + 2u], s_rot[b0 + 3u]);
+  }
+  barrier();
+}
+
 void main() {
   uint row = gl_WorkGroupID.x;
   if (row >= pc.rows) return;
@@ -77,9 +100,6 @@ void main() {
     return;
   }
 
-  // Mode 1: fused ConvRot256 + per-row dynamic INT8 quantization.
-  // For cols <= 4096 (up to 16 groups of 256), cache rotated elements in registers (16 floats/thread)
-  // so global input is read once and rotated values are never round-tripped to HBM.
   uint n_grp = pc.cols >> 8u;
   float rmax = 0.0;
   if (n_grp <= 16u) {
@@ -92,25 +112,7 @@ void main() {
         s_rot[tid * 2u + 1u] = hi_bf16(pk);
       }
       barrier();
-      if (tid < 64u) {
-        h4(s_rot[tid], s_rot[tid + 64u], s_rot[tid + 128u], s_rot[tid + 192u]);
-      }
-      barrier();
-      if (tid < 64u) {
-        uint b0 = (tid >> 4u) * 64u + (tid & 15u);
-        h4(s_rot[b0], s_rot[b0 + 32u], s_rot[b0 + 16u], s_rot[b0 + 48u]);
-      }
-      barrier();
-      if (tid < 64u) {
-        uint b0 = (tid >> 2u) * 16u + (tid & 3u);
-        h4(s_rot[b0], s_rot[b0 + 4u], s_rot[b0 + 8u], s_rot[b0 + 12u]);
-      }
-      barrier();
-      if (tid < 64u) {
-        uint b0 = tid * 4u;
-        h4(s_rot[b0], s_rot[b0 + 1u], s_rot[b0 + 2u], s_rot[b0 + 3u]);
-      }
-      barrier();
+      convrot256_in_lds(tid);
       float rv = s_rot[tid] * 0.0625;
       reg_v[g] = rv;
       rmax = max(rmax, abs(rv));
@@ -126,16 +128,15 @@ void main() {
     if (tid == 0u) scales[row] = sc;
 
     for (uint g = 0u; g < n_grp; ++g) {
-      s_rot[tid] = reg_v[g];
-      barrier();
-      if (tid < 64u) {
-        uint b = tid * 4u;
-        q_words[out_row + (g << 6u) + tid] = pack_4i8(s_rot[b], s_rot[b + 1u], s_rot[b + 2u], s_rot[b + 3u], inv_s);
+      uint q0 = uint(clamp(int(roundEven(reg_v[g] * inv_s)), -127, 127)) & 0xFFu;
+      uint q1 = subgroupShuffleXor(q0, 1u);
+      uint q2 = subgroupShuffleXor(q0, 2u);
+      uint q3 = subgroupShuffleXor(q0, 3u);
+      if ((tid & 3u) == 0u) {
+        q_words[out_row + (g << 6u) + (tid >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
       }
-      barrier();
     }
   } else {
-    // General path for cols > 4096 (two passes over input, zero extra HBM workspace).
     for (uint g = 0u; g < n_grp; ++g) {
       uint base_u32 = in_row + (g << 7u);
       if (tid < 128u) {
@@ -144,23 +145,7 @@ void main() {
         s_rot[tid * 2u + 1u] = hi_bf16(pk);
       }
       barrier();
-      if (tid < 64u) h4(s_rot[tid], s_rot[tid + 64u], s_rot[tid + 128u], s_rot[tid + 192u]);
-      barrier();
-      if (tid < 64u) {
-        uint b0 = (tid >> 4u) * 64u + (tid & 15u);
-        h4(s_rot[b0], s_rot[b0 + 32u], s_rot[b0 + 16u], s_rot[b0 + 48u]);
-      }
-      barrier();
-      if (tid < 64u) {
-        uint b0 = (tid >> 2u) * 16u + (tid & 3u);
-        h4(s_rot[b0], s_rot[b0 + 4u], s_rot[b0 + 8u], s_rot[b0 + 12u]);
-      }
-      barrier();
-      if (tid < 64u) {
-        uint b0 = tid * 4u;
-        h4(s_rot[b0], s_rot[b0 + 1u], s_rot[b0 + 2u], s_rot[b0 + 3u]);
-      }
-      barrier();
+      convrot256_in_lds(tid);
       rmax = max(rmax, abs(s_rot[tid] * 0.0625));
       barrier();
     }
@@ -181,27 +166,13 @@ void main() {
         s_rot[tid * 2u + 1u] = hi_bf16(pk);
       }
       barrier();
-      if (tid < 64u) h4(s_rot[tid], s_rot[tid + 64u], s_rot[tid + 128u], s_rot[tid + 192u]);
-      barrier();
-      if (tid < 64u) {
-        uint b0 = (tid >> 4u) * 64u + (tid & 15u);
-        h4(s_rot[b0], s_rot[b0 + 32u], s_rot[b0 + 16u], s_rot[b0 + 48u]);
-      }
-      barrier();
-      if (tid < 64u) {
-        uint b0 = (tid >> 2u) * 16u + (tid & 3u);
-        h4(s_rot[b0], s_rot[b0 + 4u], s_rot[b0 + 8u], s_rot[b0 + 12u]);
-      }
-      barrier();
-      if (tid < 64u) {
-        uint b0 = tid * 4u;
-        h4(s_rot[b0], s_rot[b0 + 1u], s_rot[b0 + 2u], s_rot[b0 + 3u]);
-      }
-      barrier();
-      if (tid < 64u) {
-        uint b = tid * 4u;
-        float inv_s_rot = inv_s * 0.0625;
-        q_words[out_row + (g << 6u) + tid] = pack_4i8(s_rot[b], s_rot[b + 1u], s_rot[b + 2u], s_rot[b + 3u], inv_s_rot);
+      convrot256_in_lds(tid);
+      uint q0 = uint(clamp(int(roundEven(s_rot[tid] * 0.0625 * inv_s)), -127, 127)) & 0xFFu;
+      uint q1 = subgroupShuffleXor(q0, 1u);
+      uint q2 = subgroupShuffleXor(q0, 2u);
+      uint q3 = subgroupShuffleXor(q0, 3u);
+      if ((tid & 3u) == 0u) {
+        q_words[out_row + (g << 6u) + (tid >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
       }
       barrier();
     }

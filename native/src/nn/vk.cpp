@@ -3,6 +3,7 @@
 #include "core/dtype.h"
 #include "core/math.h"
 
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -123,6 +124,21 @@ LinearW4A4 LinearW4A4::load(vk::Context& ctx, const Safetensors& st, std::string
   lin.group_size = sv.shape[1] > 0 ? (lin.in_features / static_cast<int>(sv.shape[1])) : group_size;
   lin.q_weight = upload_raw_tensor(ctx, st, qk);
   lin.w_scale = upload_raw_tensor(ctx, st, sk);
+  {
+    const auto ws_f32 = read_as<float>(st, sk);
+    const std::size_t gpr = static_cast<std::size_t>(std::max<std::int64_t>(1, sv.shape[1]));
+    std::vector<float> w_chan_host(static_cast<std::size_t>(lin.out_features), 1.0f);
+    for (int r = 0; r < lin.out_features; ++r) {
+      float mx = 0.0f;
+      const std::size_t base = static_cast<std::size_t>(r) * gpr;
+      for (std::size_t g = 0; g < gpr && base + g < ws_f32.size(); ++g) {
+        const float v = std::abs(ws_f32[base + g]);
+        if (std::isfinite(v) && v > mx) mx = v;
+      }
+      w_chan_host[static_cast<std::size_t>(r)] = (mx > 0.0f) ? (mx / 15.0f) : 1.0f;
+    }
+    lin.w_chan = upload_f32_vec(ctx, w_chan_host);
+  }
   std::vector<BF16> sm_host;
   if (st.has(smk)) {
     sm_host = read_as<BF16>(st, smk);
@@ -166,26 +182,49 @@ LinearW4A4 LinearW4A4::load(vk::Context& ctx, const Safetensors& st, std::string
 
 std::size_t LinearW4A4::scratch_bytes(int rows, std::size_t align_bytes) const noexcept {
   const std::size_t xrot = round_up(std::size_t(rows) * std::size_t(in_features) * sizeof(BF16), align_bytes);
+  const std::size_t xi8 =
+      round_up(std::size_t(rows) * std::size_t(in_features), align_bytes) +
+      round_up(std::size_t(rows) * std::size_t(in_features / std::max(1, group_size)) * sizeof(float), align_bytes);
   const std::size_t lt = rank > 0 ? round_up(std::size_t(rows) * std::size_t(rank) * sizeof(BF16), align_bytes) : 0u;
-  return xrot + lt + vk_lora::branches_scratch_bytes(lora_branches, rows, align_bytes);
+  return std::max(xrot, xi8) + lt + vk_lora::branches_scratch_bytes(lora_branches, rows, align_bytes);
 }
 
 void LinearW4A4::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding x,
                         vk::BufferBinding y, int rows) const {
   if (!valid() || rows <= 0) return;
   auto scope = arena.scope();
-  const vk::BufferBinding x_rot = arena.alloc(std::size_t(rows) * std::size_t(in_features) * sizeof(BF16));
   const vk::BufferBinding sm = vk_ops::whole(smooth_scale);
+  const vk::BufferBinding lu = vk_ops::whole(lora_up);
+  const vk::BufferBinding b = vk_ops::whole(bias);
+  vk::BufferBinding lt{};
+
+  if (w_chan.valid() && ops.can_gemm_w4a4_i8(rows, out_features, in_features, group_size)) {
+    const std::size_t i8_bytes = std::size_t(rows) * std::size_t(in_features);
+    const std::size_t sc_bytes = std::size_t(rows) * sizeof(float);
+    const vk::BufferBinding x_i8 = arena.alloc(i8_bytes);
+    const vk::BufferBinding x_sc = arena.alloc(sc_bytes);
+    ops.record_hadamard_quant_i8(batch, x, smooth_scale.valid() ? &sm : nullptr, x_i8, x_sc, rows, in_features,
+                                 group_size);
+    if (rank > 0) {
+      lt = arena.alloc(std::size_t(rows) * std::size_t(rank) * sizeof(BF16));
+      ops.record_gemm_bf16(batch, x, vk_ops::whole(lora_down), nullptr, lt, rows, rank, in_features);
+    }
+    batch.barrier();
+    ops.record_gemm_w4a4_i8(batch, x_i8, x_sc, vk_ops::whole(q_weight), vk_ops::whole(w_scale), vk_ops::whole(w_chan),
+                            rank > 0 ? &lt : nullptr, rank > 0 ? &lu : nullptr, bias.valid() ? &b : nullptr, y, rows,
+                            out_features, in_features, group_size, rank);
+    vk_lora::record_branches(batch, ops, arena, lora_branches, x, y, rows);
+    return;
+  }
+
+  const vk::BufferBinding x_rot = arena.alloc(std::size_t(rows) * std::size_t(in_features) * sizeof(BF16));
   ops.record_hadamard_smooth_bf16(batch, x, smooth_scale.valid() ? &sm : nullptr, x_rot, rows, in_features, group_size,
                                   true);
-  vk::BufferBinding lt{};
   if (rank > 0) {
     lt = arena.alloc(std::size_t(rows) * std::size_t(rank) * sizeof(BF16));
     ops.record_gemm_bf16(batch, x, vk_ops::whole(lora_down), nullptr, lt, rows, rank, in_features);
   }
   batch.barrier();
-  const vk::BufferBinding lu = vk_ops::whole(lora_up);
-  const vk::BufferBinding b = vk_ops::whole(bias);
   ops.record_gemm_w4a4_bf16(batch, x_rot, vk_ops::whole(q_weight), vk_ops::whole(w_scale),
                             rank > 0 ? &lt : nullptr, rank > 0 ? &lu : nullptr, bias.valid() ? &b : nullptr, y, rows,
                             out_features, in_features, group_size, rank, true);
@@ -575,8 +614,18 @@ void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena&
     gate_up_proj.record(batch, ops, norm_out, gate_up, seq_len, &arena);
     batch.barrier();
 
-    ops.record_swiglu_bf16(batch, gate_up, mid, seq_len, cfg.intermediate);
-    batch.barrier();
+    const bool fuse_down_i8 =
+        down_proj.lora_branches.empty() &&
+        ((down_proj.format == WeightFormat::int8) ||
+         (down_proj.format == WeightFormat::w4a8 && down_proj.group_size >= 16 &&
+          (down_proj.group_size & (down_proj.group_size - 1)) == 0)) &&
+        ops.can_fuse_swiglu_i8(seq_len, cfg.hidden, cfg.intermediate, false);
+    if (fuse_down_i8) {
+      ops.record_swiglu_quant_i8_cached(batch, gate_up, mid, seq_len, cfg.intermediate, false);
+    } else {
+      ops.record_swiglu_bf16(batch, gate_up, mid, seq_len, cfg.intermediate);
+      batch.barrier();
+    }
 
     down_proj.record(batch, ops, mid, norm_out, seq_len, &arena);
     batch.barrier();

@@ -38,7 +38,9 @@ Config Config::probe(const Safetensors& st) {
 
 Decoder Decoder::load(vk::Context& ctx, const std::filesystem::path& path) {
   Safetensors st(path);
-  return load(ctx, st);
+  auto m = load(ctx, st);
+  st.drop_pages();
+  return m;
 }
 
 Decoder Decoder::load(vk::Context& ctx, const Safetensors& st) {

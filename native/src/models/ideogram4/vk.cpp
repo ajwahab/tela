@@ -134,7 +134,9 @@ Config Config::probe(const Safetensors& st) {
 
 Dit Dit::load(vk::Context& ctx, const std::filesystem::path& path, const vk_lora::Stack* lora) {
   Safetensors st(path);
-  return load(ctx, st, lora);
+  auto m = load(ctx, st, lora);
+  st.drop_pages();
+  return m;
 }
 
 Dit Dit::load(vk::Context& ctx, const Safetensors& st, const vk_lora::Stack* lora) {
@@ -384,7 +386,8 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
                               blk.k_norm_w.valid() ? &knw : nullptr);
     b->barrier();
 
-    const vk_ops::AttnParams ap{l_total, l_total, cfg_.num_heads, cfg_.num_heads, cfg_.head_dim, 0.0f, false};
+    vk_ops::AttnParams ap{l_total, l_total, cfg_.num_heads, cfg_.num_heads, cfg_.head_dim, 0.0f, false};
+    ap.allow_int8 = ops.use_attn_int8();
     if (spark && spark->enabled) ops.record_attn_spark_bf16(*b, qb, kb, vb, ao, ap, *spark);
     else ops.record_attn_bf16(*b, qb, kb, vb, ao, ap);
     b->barrier();
@@ -402,8 +405,18 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     b->barrier();
     blk.w13.record(*b, ops, u, gu, l_total, &arena);
     b->barrier();
-    ops.record_swiglu_bf16(*b, gu, mid, l_total, inter);
-    b->barrier();
+    const bool fuse_w2_i8 =
+        blk.w2.lora_branches.empty() &&
+        ((blk.w2.format == vk_nn::WeightFormat::int8) ||
+         (blk.w2.format == vk_nn::WeightFormat::w4a8 && blk.w2.group_size >= 16 &&
+          (blk.w2.group_size & (blk.w2.group_size - 1)) == 0)) &&
+        ops.can_fuse_swiglu_i8(l_total, d, inter, false);
+    if (fuse_w2_i8) {
+      ops.record_swiglu_quant_i8_cached(*b, gu, mid, l_total, inter, false);
+    } else {
+      ops.record_swiglu_bf16(*b, gu, mid, l_total, inter);
+      b->barrier();
+    }
     blk.w2.record(*b, ops, mid, po, l_total, &arena);
     b->barrier();
     ops.record_gated_add_bf16_slice(*b, h, po, mod_bf16, {l_total, d, true, true, 0, 0, 3 * d});

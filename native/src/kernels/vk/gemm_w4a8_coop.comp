@@ -148,29 +148,51 @@ void main() {
     uint sm_off0 = r0 * SA_W + c0 * 4u;
     uint sm_off1 = r1 * SA_W + c0 * 4u;
 
+    uvec4 pa0 = (gr0 < pc.m && c0 < k_v4) ? a_v4[gr0 * k_v4 + c0] : uvec4(0u);
+    uvec4 pa1 = (gr1 < pc.m && c0 < k_v4) ? a_v4[gr1 * k_v4 + c0] : uvec4(0u);
+    uint grp0 = (c0 << 4u) >> g_shift;
+    uvec2 qw0 = (gc0 < pc.n && c0 < k_v4) ? w_v2[gc0 * k_v4 + c0] : uvec2(0u);
+    uvec2 qw1 = (gc1 < pc.n && c0 < k_v4) ? w_v2[gc1 * k_v4 + c0] : uvec2(0u);
+    float sr0 = 0.0;
+    if (gc0 < pc.n && c0 < k_v4) {
+      uint s_idx = gc0 * groups_per_row + grp0;
+      sr0 = decode_e4m3((s_rel_words[s_idx >> 2u] >> ((s_idx & 3u) * 8u)) & 0xFFu);
+    }
+    float sr1 = 0.0;
+    if (gc1 < pc.n && c0 < k_v4) {
+      uint s_idx = gc1 * groups_per_row + grp0;
+      sr1 = decode_e4m3((s_rel_words[s_idx >> 2u] >> ((s_idx & 3u) * 8u)) & 0xFFu);
+    }
+
     for (uint kv = 0u; kv < k_v4; kv += 4u) {
-      uint kc = kv + c0;
-      uvec4 pa0 = (gr0 < pc.m && kc < k_v4) ? a_v4[gr0 * k_v4 + kc] : uvec4(0u);
-      uvec4 pa1 = (gr1 < pc.m && kc < k_v4) ? a_v4[gr1 * k_v4 + kc] : uvec4(0u);
       sm_a_u32[sm_off0 + 0u] = pa0.x; sm_a_u32[sm_off0 + 1u] = pa0.y; sm_a_u32[sm_off0 + 2u] = pa0.z; sm_a_u32[sm_off0 + 3u] = pa0.w;
       sm_a_u32[sm_off1 + 0u] = pa1.x; sm_a_u32[sm_off1 + 1u] = pa1.y; sm_a_u32[sm_off1 + 2u] = pa1.z; sm_a_u32[sm_off1 + 3u] = pa1.w;
 
-      uint grp = (kc << 4u) >> g_shift;
-      uvec4 pb0 = uvec4(0u);
-      if (gc0 < pc.n && kc < k_v4) {
-        uint s_idx = gc0 * groups_per_row + grp;
-        uint s_byte = (s_rel_words[s_idx >> 2u] >> ((s_idx & 3u) * 8u)) & 0xFFu;
-        pb0 = unpack_w16(w_v2[gc0 * k_v4 + kc], decode_e4m3(s_byte));
-      }
-      uvec4 pb1 = uvec4(0u);
-      if (gc1 < pc.n && kc < k_v4) {
-        uint s_idx = gc1 * groups_per_row + grp;
-        uint s_byte = (s_rel_words[s_idx >> 2u] >> ((s_idx & 3u) * 8u)) & 0xFFu;
-        pb1 = unpack_w16(w_v2[gc1 * k_v4 + kc], decode_e4m3(s_byte));
-      }
+      uvec4 pb0 = (gc0 < pc.n && (kv + c0) < k_v4) ? unpack_w16(qw0, sr0) : uvec4(0u);
+      uvec4 pb1 = (gc1 < pc.n && (kv + c0) < k_v4) ? unpack_w16(qw1, sr1) : uvec4(0u);
       sm_b_u32[sm_off0 + 0u] = pb0.x; sm_b_u32[sm_off0 + 1u] = pb0.y; sm_b_u32[sm_off0 + 2u] = pb0.z; sm_b_u32[sm_off0 + 3u] = pb0.w;
       sm_b_u32[sm_off1 + 0u] = pb1.x; sm_b_u32[sm_off1 + 1u] = pb1.y; sm_b_u32[sm_off1 + 2u] = pb1.z; sm_b_u32[sm_off1 + 3u] = pb1.w;
       barrier();
+
+      uint next_kv = kv + 4u;
+      if (next_kv < k_v4) {
+        uint kc = next_kv + c0;
+        uint grp = (kc << 4u) >> g_shift;
+        pa0 = (gr0 < pc.m && kc < k_v4) ? a_v4[gr0 * k_v4 + kc] : uvec4(0u);
+        pa1 = (gr1 < pc.m && kc < k_v4) ? a_v4[gr1 * k_v4 + kc] : uvec4(0u);
+        qw0 = (gc0 < pc.n && kc < k_v4) ? w_v2[gc0 * k_v4 + kc] : uvec2(0u);
+        qw1 = (gc1 < pc.n && kc < k_v4) ? w_v2[gc1 * k_v4 + kc] : uvec2(0u);
+        sr0 = 0.0;
+        if (gc0 < pc.n && kc < k_v4) {
+          uint s_idx = gc0 * groups_per_row + grp;
+          sr0 = decode_e4m3((s_rel_words[s_idx >> 2u] >> ((s_idx & 3u) * 8u)) & 0xFFu);
+        }
+        sr1 = 0.0;
+        if (gc1 < pc.n && kc < k_v4) {
+          uint s_idx = gc1 * groups_per_row + grp;
+          sr1 = decode_e4m3((s_rel_words[s_idx >> 2u] >> ((s_idx & 3u) * 8u)) & 0xFFu);
+        }
+      }
 
       if (active_sg) {
         for (uint ks = 0u; ks < 16u; ks += 4u) {

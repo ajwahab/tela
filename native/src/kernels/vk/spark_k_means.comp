@@ -1,6 +1,7 @@
 #version 450
 
 // Pass 1 of 2-pass Spark attention: compute per-64-token K-tile means once in O(kv_len).
+// Uses all 128 threads in parallel across token stripes and reduces in LDS (4 KiB).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufK { uint k_words[]; };
@@ -25,6 +26,9 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
+shared float s_lo[2][128];
+shared float s_hi[2][128];
+
 void main() {
   uint tile = gl_WorkGroupID.x;
   uint kh = gl_WorkGroupID.y;
@@ -32,12 +36,47 @@ void main() {
 
   uint tid = gl_LocalInvocationID.x;
   uint half_words = pc.head_dim >> 1u;
-  if (tid >= half_words) return;
-
   uint t0 = tile * 64u;
   uint t1 = min(pc.kv_len, t0 + 64u);
   float inv_len = 1.0 / float(max(1u, t1 - t0));
 
+  if (half_words <= 64u) {
+    uint stripe = tid / half_words;
+    uint col = tid - stripe * half_words;
+    uint stripes = 128u / half_words;
+    float s0 = 0.0;
+    float s1 = 0.0;
+    if (stripe < stripes) {
+      for (uint pos = t0 + stripe; pos < t1; pos += stripes) {
+        uint kw = k_words[(pos * pc.kv_heads + kh) * half_words + col];
+        s0 += lo_bf16(kw);
+        s1 += hi_bf16(kw);
+      }
+      if (stripe < 2u) {
+        s_lo[stripe][col] = s0;
+        s_hi[stripe][col] = s1;
+      }
+    }
+    barrier();
+    if (stripes > 2u) {
+      for (uint st = 2u; st < stripes; ++st) {
+        if (stripe == st) {
+          s_lo[0][col] += s0;
+          s_hi[0][col] += s1;
+        }
+        barrier();
+      }
+    }
+    if (tid < half_words) {
+      float t_lo = s_lo[0][tid] + ((stripes >= 2u) ? s_lo[1][tid] : 0.0);
+      float t_hi = s_hi[0][tid] + ((stripes >= 2u) ? s_hi[1][tid] : 0.0);
+      km_words[(kh * pc.num_tiles + tile) * half_words + tid] =
+          f32_to_bf16_bits(t_lo * inv_len) | (f32_to_bf16_bits(t_hi * inv_len) << 16u);
+    }
+    return;
+  }
+
+  if (tid >= half_words) return;
   float s0 = 0.0;
   float s1 = 0.0;
   for (uint pos = t0; pos < t1; ++pos) {

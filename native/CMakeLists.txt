@@ -318,6 +318,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     rmsnorm_heads_bf16
     embed_bf16
     swiglu_bf16
+    swiglu_quant_i8
     silu_bf16
     gelu_tanh_bf16
     add_bf16
@@ -327,6 +328,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     rope_bf16
     rope_3d_bf16
     hadamard_smooth_bf16
+    hadamard_quant_i8
     convrot256_bf16
     gemm_w4a4_bf16
     gemm_w4a8_bf16
@@ -495,7 +497,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     endif()
     if(_coop_i8_rc EQUAL 0)
       set(_vk_coop_i8_enabled ON)
-      foreach(_i8sh IN ITEMS gemm_int8_coop gemm_w8a8_coop gemm_w4a8_coop)
+      foreach(_i8sh IN ITEMS gemm_int8_coop gemm_w8a8_coop gemm_w4a8_coop gemm_w4a4_i8_coop attn_i8_coop_d128 attn_spark_i8_coop_d128)
         set(_i8comp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_i8sh}.comp")
         set(_i8spv "${_vk_gen_dir}/${_i8sh}.spv")
         set(_i8hdr "${_vk_gen_dir}/vk_${_i8sh}_spv.h")
@@ -523,6 +525,35 @@ if(_tela_backend_resolved STREQUAL "vulkan")
           VERBATIM
         )
         list(APPEND _vk_shader_headers "${_i8hdr}")
+      endforeach()
+      foreach(_i8rsh IN ITEMS attn_i8_coop_d128 attn_spark_i8_coop_d128)
+        set(_i8rcomp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_i8rsh}.comp")
+        set(_i8rspv "${_vk_gen_dir}/${_i8rsh}_reg.spv")
+        set(_i8rhdr "${_vk_gen_dir}/vk_${_i8rsh}_reg_spv.h")
+        set(_i8ropt "")
+        if(TELA_GLSLC)
+          set(_i8rcmd ${TELA_GLSLC} --target-env=vulkan1.3 -O -DTELA_VK_ATTN_REG_ACCUM=1 -o "${_i8rspv}" "${_i8rcomp}")
+        else()
+          set(_i8rcmd ${TELA_GLSLANG} -V --target-env vulkan1.3 -DTELA_VK_ATTN_REG_ACCUM=1 -o "${_i8rspv}" "${_i8rcomp}")
+          if(TELA_SPIRV_OPT)
+            set(_i8ropt COMMAND ${TELA_SPIRV_OPT} -O "${_i8rspv}" -o "${_i8rspv}")
+          endif()
+        endif()
+        set(_i8rval "")
+        if(TELA_SPIRV_VAL)
+          set(_i8rval COMMAND ${TELA_SPIRV_VAL} --target-env vulkan1.3 "${_i8rspv}")
+        endif()
+        add_custom_command(
+          OUTPUT "${_i8rhdr}"
+          COMMAND ${_i8rcmd}
+          ${_i8ropt}
+          ${_i8rval}
+          COMMAND ${CMAKE_COMMAND} -DIN=${_i8rspv} -DOUT=${_i8rhdr} -DNAME=${_i8rsh}_reg -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+          DEPENDS "${_i8rcomp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+          COMMENT "Compiling Vulkan cooperative matrix INT8 reg-accum shader ${_i8rsh}.comp -> SPIR-V"
+          VERBATIM
+        )
+        list(APPEND _vk_shader_headers "${_i8rhdr}")
       endforeach()
     endif()
   endif()

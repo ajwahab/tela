@@ -48,7 +48,9 @@ Config Config::probe(const Safetensors& st) {
 
 ImageDecoder ImageDecoder::load(vk::Context& ctx, const std::filesystem::path& path) {
   Safetensors st(path);
-  return load(ctx, st);
+  auto m = load(ctx, st);
+  st.drop_pages();
+  return m;
 }
 
 ImageDecoder ImageDecoder::load(vk::Context& ctx, const Safetensors& st) {
@@ -431,7 +433,9 @@ int VideoDecoder::output_frames(int latent_t, int clip_length, int token_drop, i
 
 VideoDecoder VideoDecoder::load(vk::Context& ctx, const std::filesystem::path& path) {
   Safetensors st(path);
-  return load(ctx, st);
+  auto m = load(ctx, st);
+  st.drop_pages();
+  return m;
 }
 
 VideoDecoder VideoDecoder::load(vk::Context& ctx, const Safetensors& st) {
@@ -896,7 +900,9 @@ int VideoEncoder::latent_frames(int frames, int clip_length, int token_drop) {
 
 VideoEncoder VideoEncoder::load(vk::Context& ctx, const std::filesystem::path& path) {
   Safetensors st(path);
-  return load(ctx, st);
+  auto m = load(ctx, st);
+  st.drop_pages();
+  return m;
 }
 
 VideoEncoder VideoEncoder::load(vk::Context& ctx, const Safetensors& st) {

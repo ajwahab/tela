@@ -156,7 +156,9 @@ Config Config::probe(const Safetensors& st) {
 
 Dit Dit::load(vk::Context& ctx, const std::filesystem::path& path, const vk_lora::Stack* lora) {
   Safetensors st(path);
-  return load(ctx, st, lora);
+  auto m = load(ctx, st, lora);
+  st.drop_pages();
+  return m;
 }
 
 Dit Dit::load(vk::Context& ctx, const Safetensors& st, const vk_lora::Stack* lora) {
@@ -390,7 +392,9 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       ops.record_qkv_split_bf16(*b, tqkv, &rope_b, q_all, k_all, v_all, tsp, &tnq, &tnk);
       b->barrier();
 
-      const vk_ops::AttnParams ap{total_rows, total_rows, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+      vk_ops::AttnParams ap{total_rows, total_rows, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+      ap.active_q_rows = is_final ? vid_rows : 0;
+      ap.allow_int8 = ops.use_attn_int8();
       if (spark && spark->enabled) ops.record_attn_spark_bf16(*b, q_all, k_all, v_all, a_all, ap, *spark);
       else ops.record_attn_bf16(*b, q_all, k_all, v_all, a_all, ap);
       b->barrier();
